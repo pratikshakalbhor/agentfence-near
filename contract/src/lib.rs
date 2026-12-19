@@ -1,34 +1,149 @@
-//! `agentfence` — a policy-enforced agent treasury.
+//! `agentfence` — a policy-enforced agent treasury on NEAR (V2 Phase 2).
 //!
-//! Status: work in progress. Data types, owner-only admin methods,
-//! `request_spend` (policy gate + audit log + MPC signature).
+//! Security properties:
+//! - Fee-inclusive per-tx and daily cap accounting (`amount + max_fee`).
+//! - Strict EIP-1559 fee & gas validation (`gas_limit == 21_000`,
+//!   `0 < max_fee_per_gas`, `max_priority_fee_per_gas <= max_fee_per_gas`).
+//! - Canonicalized, validated allowlist destinations (`evm:0x` + 40 lowercase hex).
+//! - **Mandatory** `client_request_id` bound to `(agent_id, params_hash)` to reject
+//!   duplicate and conflicting-parameter retries.
+//! - **Strict sequential** Ethereum nonce allocation (`nonce == expected_nonce`),
+//!   preventing jumps, gaps, `u64::MAX` poisoning, and in-flight collisions.
+//! - **Conservative MPC failure handling** via `env::promise_result_checked`:
+//!   opaque `PromiseResult::Failed` and malformed `Successful` responses move
+//!   to `RequestStatus::SigningAmbiguous` (never auto-refunded or nonce-released).
+//! - Owner-only `mark_signing_ambiguous(request_id)` for stuck `Signing` requests
+//!   after `SIGNING_TIMEOUT_NANOS` (never refunds or releases nonces).
+//! - Separate unverified off-chain `BroadcastStatus` observations.
+//! - Per-agent rate limiting, unregistered-caller zero-storage rejection, and
+//!   minimum liquid NEAR reserve checks.
+//! - Explicit prepaid gas validation (`MIN_REQUEST_PREPAID_GAS = 360 TGas`).
+//! - `O(limit)` indexed `get_audit_log`, decoupled `audit_counter`, and
+//!   `get_audit_log_len`.
+//! - **Phase 2 governance & access control:**
+//!   - Optional pause-only emergency `guardian` + `global_paused` (never blocks
+//!     pending `on_sign` callbacks or conservative accounting).
+//!   - Explicit contract-level agent revocation preserving all replay history.
+//!   - Bounded, configurable timelock (default 1h) for privilege expansions
+//!     (`AddDestination`, `IncreaseLimits`, `ReactivateAgent`) with immediate
+//!     restrictive actions and per-agent policy-version stale-proposal checks.
+//!   - Two-step ownership transfer (`propose_owner` / `accept_ownership` /
+//!     `cancel_ownership_transfer`) invalidating outgoing-owner proposals.
 
 mod audit;
 mod policy;
 
-pub use audit::{AuditEntry, Decision, SignResult, SignatureOut, SpendResult};
+pub use audit::{
+    AuditEntry, BroadcastStatus, ClientRequestBinding, Decision, GovernanceAction,
+    GovernanceProposal, GovernanceStatus, ProposalStatus, RateWindow, RequestRecord, RequestStatus,
+    SignResult, SignatureOut, SpendResult,
+};
 pub use policy::{Policy, SpendWindow};
 
 use near_sdk::json_types::U128;
 use near_sdk::store::{IterableMap, LookupSet, Vector};
-use near_sdk::{env, near, require, AccountId, BorshStorageKey, Gas, NearToken, PanicOnDefault, Promise, PromiseError, PromiseOrValue};
+use near_sdk::{
+    env, near, require, AccountId, BorshStorageKey, Gas, NearToken, PanicOnDefault, Promise,
+    PromiseOrValue,
+};
 use omni_transaction::evm::utils::parse_eth_address;
 use omni_transaction::{TransactionBuilder, TxBuilder, EVM};
 
 /// Nanoseconds per UTC day, used to derive the current `day_index`.
 const NANOS_PER_DAY: u64 = 86_400_000_000_000;
+/// Timeout after which the owner may mark a stuck `Signing` request ambiguous
+/// (10 minutes — comfortably beyond NEAR's ~200-block yield timeout).
+const SIGNING_TIMEOUT_NANOS: u64 = 600_000_000_000;
 
-/// Gas attached to the outbound MPC `sign` call.
+/// Gas attached to the outbound MPC `sign` call (300 TGas).
+/// Note: NEAR protocol v83 (`nearcore 2.11.0`) raised `max_total_prepaid_gas`
+/// from 300 TGas to 1,000 TGas (1 PGas), allowing 300 + 50 + execution overhead.
 const SIGN_GAS: Gas = Gas::from_tgas(300);
-/// Gas reserved for the `on_sign` callback.
+/// Gas reserved for the `on_sign` callback (50 TGas).
 const ON_SIGN_GAS: Gas = Gas::from_tgas(50);
-/// MPC `sign` deposit: 0.05 NEAR in yoctoNEAR.
+/// Minimum prepaid gas required on `request_spend` (`SIGN_GAS + ON_SIGN_GAS + 10 TGas`).
+const MIN_REQUEST_PREPAID_GAS: Gas = Gas::from_tgas(360);
+/// Maximum MPC callback response bytes read by `env::promise_result_checked`.
+const MAX_MPC_RESPONSE_BYTES: usize = 4_096;
+
+/// MPC `sign` attached deposit: 0.05 NEAR in yoctoNEAR.
+/// Observed refunded in full on `v1.signer-prod.testnet` (see `scripts/testnet-demo.md`),
+/// but temporarily locked per concurrent in-flight signing call.
 const SIGN_DEPOSIT_YOCTO: u128 = 50_000_000_000_000_000_000_000;
+/// Conservative upper bound on storage bytes added by one accepted request
+/// lifecycle (measured max ≈ 1,496 B; 2,000 B adds ~34% headroom).
+const MAX_REQUEST_STORAGE_BYTES: u128 = 2_000;
+/// Conservative upper bound on storage bytes added by one persistent `Blocked`
+/// audit record (measured ≈ 331 B incl. initial `RateWindow`; 512 B adds margin).
+const MAX_BLOCKED_AUDIT_STORAGE_BYTES: u128 = 512;
+/// Minimum liquid NEAR buffer required beyond storage staking + pending MPC deposits.
+const MIN_CONTRACT_RESERVE_YOCTO: u128 = 100_000_000_000_000_000_000_000;
 
 /// EVM chain id: Sepolia.
 const CHAIN_ID_SEPOLIA: u64 = 11_155_111;
+/// Gas limit for plain native ETH transfers (empty calldata).
+const ETH_TRANSFER_GAS_LIMIT: u64 = 21_000;
 /// Hard cap on total transaction fees (max fee × gas limit), in wei.
 const MAX_FEE_WEI: u128 = 5_000_000_000_000_000;
+
+/// Maximum byte length of a mandatory `client_request_id`.
+const MAX_CLIENT_REQUEST_ID_LEN: usize = 128;
+
+/// Per-agent rate-limit window duration (1 minute).
+const RATE_WINDOW_NANOS: u64 = 60_000_000_000;
+/// Maximum `request_spend` calls accepted per agent per minute window.
+const MAX_REQUESTS_PER_WINDOW: u32 = 20;
+/// Maximum persistent `Blocked` audit entries written per agent per minute window.
+const MAX_BLOCKED_AUDITS_PER_WINDOW: u32 = 5;
+/// Maximum registered-agent `request_spend` attempts per UTC day (prototype config).
+const MAX_REQUESTS_PER_DAY: u32 = 100;
+
+/// Default timelock delay for governance proposals (1 hour).
+const DEFAULT_TIMELOCK_DELAY_NANOS: u64 = 3_600_000_000_000;
+/// Minimum allowed configurable timelock delay (10 minutes).
+const MIN_TIMELOCK_DELAY_NANOS: u64 = 600_000_000_000;
+/// Maximum allowed configurable timelock delay (7 days).
+const MAX_TIMELOCK_DELAY_NANOS: u64 = 7 * NANOS_PER_DAY;
+/// Maximum number of retained governance proposal records globally (incl. invalidated).
+const MAX_RETAINED_PROPOSALS: u64 = 32;
+/// Maximum number of retained agent-scoped proposals globally (reserves 4 slots
+/// out of 32 for non-agent-scoped global governance proposals).
+const MAX_AGENT_RETAINED_PROPOSALS: u64 = 28;
+/// Maximum number of retained agent-scoped governance proposals per agent.
+const MAX_PENDING_PROPOSALS_PER_AGENT: u64 = 8;
+/// Hard bound on removals per `prune_invalidated` call.
+const MAX_PRUNE: u64 = 32;
+/// Exact byte length of canonical `"evm:0x" + 40 hex` destination string.
+const MAX_DESTINATION_LEN: usize = 46;
+/// Hard bound on serialized Borsh bytes for any single governance proposal.
+const MAX_PROPOSAL_SERIALIZED_BYTES: usize = 512;
+/// Hard bound on emitted NEP-297 governance event log bytes (well under NEAR's 16,384 B limit).
+const MAX_EVENT_LOG_BYTES: usize = 1_024;
+/// Conservative upper bound on storage bytes added by one largest governance proposal
+/// (including `IterableMap` index entry and `Vec<u64>` retained-ID slot).
+/// Verified by `measure_largest_governance_proposal_storage` unit test.
+const MAX_PROPOSAL_STORAGE_BYTES: u128 = 1_024;
+
+/// NEP-297 event metadata for governance events.
+const GOV_EVENT_STANDARD: &str = "agentfence-governance";
+const GOV_EVENT_VERSION: &str = "1.0.0";
+
+/// Emit a NEP-297-compatible structured JSON governance event, enforcing
+/// `MAX_EVENT_LOG_BYTES` so events always fit inside NEAR runtime log limits.
+fn emit_governance_event(event: &str, data: near_sdk::serde_json::Value) {
+    let payload = near_sdk::serde_json::json!({
+        "standard": GOV_EVENT_STANDARD,
+        "version": GOV_EVENT_VERSION,
+        "event": event,
+        "data": [data],
+    });
+    let line = format!("EVENT_JSON:{payload}");
+    require!(
+        line.len() <= MAX_EVENT_LOG_BYTES,
+        "governance event exceeds MAX_EVENT_LOG_BYTES"
+    );
+    env::log_str(&line);
+}
 
 /// Unique storage prefixes, one variant per collection.
 #[near(serializers = [borsh])]
@@ -38,9 +153,18 @@ enum StorageKey {
     SpendWindows,
     Allowlist,
     AuditLog,
+    Requests,
+    ClientRequests,
+    NonceClaims,
+    NonceFloors,
+    NextNonces,
+    RateWindows,
+    RevokedAgents,
+    AgentPolicyVersions,
+    GovernanceProposals,
 }
 
-/// The `agentfence` contract state.
+/// The `agentfence` contract state (V2 Phase 2).
 #[near(contract_state)]
 #[derive(PanicOnDefault)]
 pub struct Contract {
@@ -50,17 +174,63 @@ pub struct Contract {
     pub mpc_account: AccountId,
     /// Spend policies keyed by agent account.
     policies: IterableMap<AccountId, Policy>,
-    /// Spend windows keyed by agent account.
+    /// Spend windows keyed by agent account (UTC-day authorization-time limits).
     spend_windows: IterableMap<AccountId, SpendWindow>,
-    /// Allowed `"<agent_id>|<destination>"` pairs.
+    /// Allowed `"<agent_id>|<lowercase_destination>"` pairs.
     allowlist: LookupSet<String>,
     /// Append-only audit log.
     audit_log: Vector<AuditEntry>,
+    /// Monotonic audit identifier counter (decoupled from `audit_log.len()`).
+    audit_counter: u64,
+    /// Spend request records keyed by contract `request_id`.
+    requests: IterableMap<u64, RequestRecord>,
+    /// Monotonic counter for generating unique contract `request_id` values.
+    request_counter: u64,
+    /// Mandatory idempotency map: `"<agent_id>|<client_request_id>" -> ClientRequestBinding`.
+    client_requests: IterableMap<String, ClientRequestBinding>,
+    /// Ethereum nonce claims: `"<agent_id>|<evm_nonce>" -> request_id`.
+    /// Never released on ambiguous failures or unverified broadcast reports.
+    nonce_claims: IterableMap<String, u64>,
+    /// Owner-controlled minimum accepted Ethereum nonce per agent (recovery only).
+    nonce_floors: IterableMap<AccountId, u64>,
+    /// Next strict sequential Ethereum nonce per agent (advances synchronously on request).
+    next_nonces: IterableMap<AccountId, u64>,
+    /// Per-agent fixed-window rate limiter state.
+    rate_windows: IterableMap<AccountId, RateWindow>,
+    /// Number of requests currently in `RequestStatus::Signing` (for MPC deposit accounting).
+    pending_sign_count: u64,
+    /// Proposed owner account awaiting two-step `accept_ownership`.
+    pending_owner: Option<AccountId>,
+    /// Optional emergency guardian account (pause-only authority).
+    guardian: Option<AccountId>,
+    /// Whether the entire contract is under emergency pause.
+    global_paused: bool,
+    /// Monotonic epoch incremented on each completed ownership transfer.
+    ownership_epoch: u64,
+    /// Monotonic version incremented on global configuration changes (e.g. timelock delay).
+    global_config_version: u64,
+    /// Configurable, bounded timelock delay for governance proposals (nanos).
+    timelock_delay_nanos: u64,
+    /// Revoked agents (separate set to keep `Policy` Borsh/JSON layout unchanged).
+    revoked_agents: LookupSet<AccountId>,
+    /// Count of currently revoked agents.
+    revoked_agents_count: u64,
+    /// Per-agent monotonic version bumped on every relevant policy mutation so
+    /// stale proposals cannot execute.
+    agent_policy_versions: IterableMap<AccountId, u64>,
+    /// Retained governance proposals keyed by monotonic `proposal_id`.
+    /// Executed, cancelled, and cleaned invalidated proposals are removed.
+    proposals: IterableMap<u64, GovernanceProposal>,
+    /// Monotonic counter for unique governance proposal IDs (never reused).
+    proposal_counter: u64,
+    /// Bounded index of actual retained proposal IDs (mirrors `proposals` keys,
+    /// max `MAX_RETAINED_PROPOSALS = 32`, never reset on ownership transfer).
+    retained_proposal_ids: Vec<u64>,
 }
 
 #[near]
 impl Contract {
-    /// Initialize a new fence owned by `owner`, using `mpc_account` for
+    /// Initialize a new V2 fence owned by `owner`, using `mpc_account` for
     /// Chain Signatures.
     #[init]
     pub fn new(owner: AccountId, mpc_account: AccountId) -> Self {
@@ -71,6 +241,27 @@ impl Contract {
             spend_windows: IterableMap::new(StorageKey::SpendWindows),
             allowlist: LookupSet::new(StorageKey::Allowlist),
             audit_log: Vector::new(StorageKey::AuditLog),
+            audit_counter: 0,
+            requests: IterableMap::new(StorageKey::Requests),
+            request_counter: 0,
+            client_requests: IterableMap::new(StorageKey::ClientRequests),
+            nonce_claims: IterableMap::new(StorageKey::NonceClaims),
+            nonce_floors: IterableMap::new(StorageKey::NonceFloors),
+            next_nonces: IterableMap::new(StorageKey::NextNonces),
+            rate_windows: IterableMap::new(StorageKey::RateWindows),
+            pending_sign_count: 0,
+            pending_owner: None,
+            guardian: None,
+            global_paused: false,
+            ownership_epoch: 0,
+            global_config_version: 0,
+            timelock_delay_nanos: DEFAULT_TIMELOCK_DELAY_NANOS,
+            revoked_agents: LookupSet::new(StorageKey::RevokedAgents),
+            revoked_agents_count: 0,
+            agent_policy_versions: IterableMap::new(StorageKey::AgentPolicyVersions),
+            proposals: IterableMap::new(StorageKey::GovernanceProposals),
+            proposal_counter: 0,
+            retained_proposal_ids: Vec::new(),
         }
     }
 
@@ -82,9 +273,213 @@ impl Contract {
         );
     }
 
-    /// Allowlist key for an agent/destination pair.
+    /// Panic unless the caller is the owner or the configured emergency guardian.
+    fn require_owner_or_guardian(&self) {
+        let caller = env::predecessor_account_id();
+        let is_guardian = self.guardian.as_ref() == Some(&caller);
+        require!(
+            caller == self.owner || is_guardian,
+            "only the owner or guardian may call this method"
+        );
+    }
+
+    /// Current policy version for `agent_id` (defaults to 0).
+    fn agent_policy_version(&self, agent_id: &AccountId) -> u64 {
+        self.agent_policy_versions
+            .get(agent_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Increment `agent_id`'s policy version after every relevant policy mutation
+    /// so stale proposals fail revalidation at execution time.
+    fn bump_agent_policy_version(&mut self, agent_id: &AccountId) {
+        let next = self
+            .agent_policy_version(agent_id)
+            .checked_add(1)
+            .expect("agent_policy_version overflow");
+        self.agent_policy_versions.insert(agent_id.clone(), next);
+    }
+
+    /// Return the invalidation reason for a retained proposal, or `None` if valid.
+    /// Every proposal checks `ownership_epoch` AND `global_config_version`;
+    /// agent-scoped proposals additionally check `agent_policy_version`.
+    fn proposal_invalidation_reason(&self, p: &GovernanceProposal) -> Option<&'static str> {
+        if p.ownership_epoch != self.ownership_epoch {
+            return Some("ownership_epoch_changed");
+        }
+        if p.global_config_version != self.global_config_version {
+            return Some("global_config_version_changed");
+        }
+        if let Some(agent_id) = p.action.agent_id() {
+            if p.agent_policy_version != Some(self.agent_policy_version(agent_id)) {
+                return Some("agent_policy_version_changed");
+            }
+        }
+        None
+    }
+
+    /// Count actual retained agent-scoped proposals across all agents
+    /// (including invalidated records until pruned).
+    fn total_agent_retained_proposal_count(&self) -> u64 {
+        let mut count: u64 = 0;
+        for id in &self.retained_proposal_ids {
+            if let Some(p) = self.proposals.get(id) {
+                if p.action.agent_id().is_some() {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
+    }
+
+    /// Count actual retained proposal records targeting `agent_id`
+    /// (including invalidated records until cleaned).
+    fn agent_retained_proposal_count(&self, agent_id: &AccountId) -> u64 {
+        let mut count: u64 = 0;
+        for id in &self.retained_proposal_ids {
+            if let Some(p) = self.proposals.get(id) {
+                if p.action.agent_id() == Some(agent_id) {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
+    }
+
+    /// Count currently valid (non-invalidated) pending proposals.
+    fn live_pending_proposal_count(&self) -> u64 {
+        let mut count: u64 = 0;
+        for id in &self.retained_proposal_ids {
+            if let Some(p) = self.proposals.get(id) {
+                if self.proposal_invalidation_reason(p).is_none() {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
+    }
+
+    /// Remove a proposal record from both `proposals` and `retained_proposal_ids`.
+    fn remove_retained_proposal(&mut self, proposal_id: u64) -> Option<GovernanceProposal> {
+        if let Some(pos) = self
+            .retained_proposal_ids
+            .iter()
+            .position(|&x| x == proposal_id)
+        {
+            self.retained_proposal_ids.swap_remove(pos);
+        }
+        self.proposals.remove(&proposal_id)
+    }
+
+    /// Queue a validated timelocked governance proposal with strict storage bounds.
+    fn create_proposal(&mut self, action: GovernanceAction) -> GovernanceProposal {
+        self.require_owner();
+        let retained_len = self.proposals.len() as u64;
+        require!(
+            retained_len == self.retained_proposal_ids.len() as u64,
+            "retained proposal index invariant violated"
+        );
+        require!(
+            retained_len < MAX_RETAINED_PROPOSALS,
+            "max retained proposals reached"
+        );
+        if let Some(target_agent) = action.agent_id() {
+            require!(
+                self.total_agent_retained_proposal_count() < MAX_AGENT_RETAINED_PROPOSALS,
+                "max agent-scoped retained proposals reached (4 slots reserved for global governance)"
+            );
+            require!(
+                self.agent_retained_proposal_count(target_agent) < MAX_PENDING_PROPOSALS_PER_AGENT,
+                "max pending proposals per agent reached"
+            );
+        }
+        let reserve_needed = MAX_PROPOSAL_STORAGE_BYTES
+            .saturating_mul(env::storage_byte_cost().as_yoctonear())
+            .saturating_add(MIN_CONTRACT_RESERVE_YOCTO);
+        require!(
+            self.available_near_for_new_sign() >= reserve_needed,
+            "insufficient contract NEAR reserve for governance proposal"
+        );
+
+        let id = self.proposal_counter;
+        self.proposal_counter = self
+            .proposal_counter
+            .checked_add(1)
+            .expect("proposal_counter overflow");
+        require!(
+            !self.retained_proposal_ids.contains(&id),
+            "duplicate retained proposal id"
+        );
+
+        let now = env::block_timestamp();
+        let execute_after = now.saturating_add(self.timelock_delay_nanos);
+        let agent_policy_version = action
+            .agent_id()
+            .map(|agent_id| self.agent_policy_version(agent_id));
+        let action_kind = action.kind();
+        let target_agent = action.agent_id().map(|a| a.to_string());
+        let proposal = GovernanceProposal {
+            id,
+            action,
+            status: ProposalStatus::Pending,
+            proposer: self.owner.clone(),
+            ownership_epoch: self.ownership_epoch,
+            agent_policy_version,
+            global_config_version: self.global_config_version,
+            created_at: now,
+            execute_after,
+        };
+        let serialized =
+            near_sdk::borsh::to_vec(&proposal).expect("failed to serialize governance proposal");
+        require!(
+            serialized.len() <= MAX_PROPOSAL_SERIALIZED_BYTES,
+            "governance proposal exceeds MAX_PROPOSAL_SERIALIZED_BYTES"
+        );
+        self.proposals.insert(id, proposal.clone());
+        self.retained_proposal_ids.push(id);
+        emit_governance_event(
+            "proposal_created",
+            near_sdk::serde_json::json!({
+                "proposal_id": id,
+                "action_kind": action_kind,
+                "agent_id": target_agent,
+                "proposer": self.owner.to_string(),
+                "ownership_epoch": self.ownership_epoch,
+                "agent_policy_version": agent_policy_version,
+                "global_config_version": self.global_config_version,
+                "execute_after": execute_after.to_string(),
+            }),
+        );
+        proposal
+    }
+
+    /// Allowlist key for an agent/destination pair (canonicalized to lowercase).
+    /// NEAR `AccountId` forbids `|`, so this delimiter is unambiguous.
     fn allowlist_key(agent_id: &AccountId, destination: &str) -> String {
-        format!("{agent_id}|{destination}")
+        format!("{agent_id}|{}", destination.to_ascii_lowercase())
+    }
+
+    /// Idempotency key for an agent/client_request_id pair.
+    fn client_request_key(agent_id: &AccountId, client_request_id: &str) -> String {
+        format!("{agent_id}|{client_request_id}")
+    }
+
+    /// Nonce-claim key for an agent/Ethereum nonce pair.
+    fn nonce_claim_key(agent_id: &AccountId, nonce: u64) -> String {
+        format!("{agent_id}|{nonce}")
+    }
+
+    /// Canonicalize a valid `"evm:0x" + 40 hex` destination to lowercase.
+    fn canonical_destination(destination: &str) -> Option<String> {
+        if destination.len() != MAX_DESTINATION_LEN {
+            return None;
+        }
+        let hex = destination.strip_prefix("evm:0x")?;
+        if hex.len() != 40 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(format!("evm:0x{}", hex.to_ascii_lowercase()))
     }
 
     /// Parse `"evm:0x"` + 40 hex chars into a 20-byte address.
@@ -94,6 +489,85 @@ impl Contract {
             return None;
         }
         Some(parse_eth_address(hex))
+    }
+
+    /// Validate a mandatory `client_request_id`: 1..=128 ASCII chars in `[A-Za-z0-9._:-]`.
+    fn validate_client_request_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= MAX_CLIENT_REQUEST_ID_LEN
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    }
+
+    /// Validate an Ethereum transaction hash (`"0x"` + 64 ASCII hex chars).
+    fn is_valid_tx_hash(tx_hash: &str) -> bool {
+        match tx_hash.strip_prefix("0x") {
+            Some(hex) => hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()),
+            None => false,
+        }
+    }
+
+    /// Validate that a decoded MPC signature contains non-empty valid hex fields
+    /// and a recovery_id in `{0, 1}`.
+    fn is_valid_sign_result(sig: &SignResult) -> bool {
+        (sig.recovery_id == 0 || sig.recovery_id == 1)
+            && !sig.big_r.affine_point.is_empty()
+            && sig
+                .big_r
+                .affine_point
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+            && !sig.s.scalar.is_empty()
+            && sig.s.scalar.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    /// Canonical parameter fingerprint used to bind a `client_request_id` to
+    /// exact transaction parameters (even before full tx construction).
+    fn params_hash(
+        destination: &str,
+        amount: U128,
+        nonce: u64,
+        max_fee_per_gas: U128,
+        max_priority_fee_per_gas: U128,
+        gas_limit: u64,
+    ) -> String {
+        let canonical = format!(
+            "{}|{}|{}|{}|{}|{}",
+            destination.to_ascii_lowercase(),
+            amount.0,
+            nonce,
+            max_fee_per_gas.0,
+            max_priority_fee_per_gas.0,
+            gas_limit
+        );
+        hex_bytes(&env::keccak256(canonical.as_bytes()))
+    }
+
+    /// Build a `Blocked` `SpendResult` with no signature or payload.
+    fn blocked_result(reason: &str) -> SpendResult {
+        SpendResult {
+            decision: Decision::Blocked,
+            reason: Some(reason.to_string()),
+            signature: None,
+            payload_hash: None,
+            unsigned_tx: None,
+        }
+    }
+
+    /// Current liquid NEAR balance available beyond storage staking and
+    /// temporarily locked deposits for pending MPC signing calls.
+    fn available_near_for_new_sign(&self) -> u128 {
+        let total = env::account_balance().as_yoctonear();
+        let locked_staking = env::account_locked_balance().as_yoctonear();
+        let storage_cost = u128::from(env::storage_usage())
+            .saturating_mul(env::storage_byte_cost().as_yoctonear());
+        let pending_deposits =
+            u128::from(self.pending_sign_count).saturating_mul(SIGN_DEPOSIT_YOCTO);
+        let encumbered = locked_staking
+            .saturating_add(storage_cost)
+            .saturating_add(pending_deposits);
+        total.saturating_sub(encumbered)
     }
 
     /// Build the unsigned EVM (Sepolia) transaction and its keccak256
@@ -118,62 +592,690 @@ impl Contract {
             .max_priority_fee_per_gas(max_priority_fee_per_gas.0)
             .gas_limit(gas_limit as u128)
             .build();
-        // EIP-1559: unsigned bytes = signing preimage, hash = keccak256.
         let unsigned = tx.build_for_signing();
         let hash = env::keccak256(&unsigned);
         Some((unsigned, hash))
     }
 
-    // ------------------------------------------------------- admin (owner-only)
-    // -------------------------------------------------------
+    /// Record a blocked decision respecting both the per-window persistent audit
+    /// cap and the protected liquid NEAR reserve. Always emits `env::log_str`.
+    fn record_blocked_bounded(
+        &mut self,
+        agent_id: &AccountId,
+        rate: &mut RateWindow,
+        destination: &str,
+        amount: U128,
+        reason: &str,
+    ) {
+        let audit_reserve_needed = MAX_BLOCKED_AUDIT_STORAGE_BYTES
+            .saturating_mul(env::storage_byte_cost().as_yoctonear())
+            .saturating_add(MIN_CONTRACT_RESERVE_YOCTO);
+        let can_persist = rate.blocked_audit_count < MAX_BLOCKED_AUDITS_PER_WINDOW
+            && self.available_near_for_new_sign() >= audit_reserve_needed;
+        if can_persist {
+            rate.blocked_audit_count = rate.blocked_audit_count.saturating_add(1);
+            self.rate_windows.insert(agent_id.clone(), *rate);
+            self.record_audit(
+                agent_id,
+                destination,
+                amount,
+                Decision::Blocked,
+                Some(reason.to_string()),
+            );
+        } else {
+            self.rate_windows.insert(agent_id.clone(), *rate);
+            env::log_str(&format!(
+                "request_spend decision=Blocked audit_capped=true agent_id={agent_id} amount={} reason={reason}",
+                amount.0
+            ));
+        }
+    }
 
-    /// Create or update the spend policy for `agent_id`.
+    // ----------------------------------------- governance & admin (Phase 2.1)
+    // ------------------------------------------------------------------------
+
+    /// Configure or clear the optional emergency guardian account (owner-only).
+    /// Guardian permissions (exact):
+    /// 1. `emergency_pause_global`
+    /// 2. `set_paused(agent_id, true)`
+    /// 3. `revoke_agent(agent_id)`
+    /// 4. `cancel_proposal(proposal_id)`
+    /// Plus maintenance-only `cleanup_invalidated_proposals(max_cleanup)`.
+    /// The guardian CANNOT resume, reactivate, register agents, increase limits,
+    /// add destinations, change ownership/config/MPC/nonce floor, refund, or pay.
+    pub fn set_guardian(&mut self, guardian: Option<AccountId>) {
+        self.require_owner();
+        self.guardian = guardian.clone();
+        emit_governance_event(
+            "guardian_updated",
+            near_sdk::serde_json::json!({
+                "guardian": guardian.map(|g| g.to_string()),
+                "caller": env::predecessor_account_id().to_string(),
+            }),
+        );
+    }
+
+    /// Activate global emergency pause (owner OR guardian).
+    /// Blocks all new `request_spend` authorizations without affecting pending
+    /// `on_sign` callbacks, `mark_signing_ambiguous`, or conservative accounting.
+    /// Increments `global_config_version` only when state actually changes
+    /// (invalidating previously queued proposals; repeated calls are no-ops).
+    pub fn emergency_pause_global(&mut self) {
+        self.require_owner_or_guardian();
+        let changed = !self.global_paused;
+        self.global_paused = true;
+        if changed {
+            self.global_config_version = self
+                .global_config_version
+                .checked_add(1)
+                .expect("global_config_version overflow");
+        }
+        emit_governance_event(
+            "global_paused",
+            near_sdk::serde_json::json!({
+                "caller": env::predecessor_account_id().to_string(),
+                "changed": changed,
+                "global_config_version": self.global_config_version,
+            }),
+        );
+    }
+
+    /// Set global pause state (owner-only; guardian must use `emergency_pause_global`).
+    /// Increments `global_config_version` only when state actually changes.
+    pub fn set_global_paused(&mut self, paused: bool) {
+        self.require_owner();
+        let changed = self.global_paused != paused;
+        self.global_paused = paused;
+        if changed {
+            self.global_config_version = self
+                .global_config_version
+                .checked_add(1)
+                .expect("global_config_version overflow");
+        }
+        emit_governance_event(
+            if paused {
+                "global_paused"
+            } else {
+                "global_resumed"
+            },
+            near_sdk::serde_json::json!({
+                "caller": env::predecessor_account_id().to_string(),
+                "changed": changed,
+                "global_config_version": self.global_config_version,
+            }),
+        );
+    }
+
+    /// Propose a two-step ownership transfer (owner-only).
+    /// Current owner retains full authority until `accept_ownership` succeeds.
     ///
-    /// Keeps the existing `paused` value on update; defaults to `false` on
-    /// create. Requires `0 < per_tx_limit <= daily_cap`.
+    /// Note: two-step ownership transfer protects against address typos during
+    /// handover; it is **not** equivalent to multisig security.
+    pub fn propose_owner(&mut self, new_owner: AccountId) {
+        self.require_owner();
+        require!(
+            new_owner != self.owner,
+            "new owner must differ from current owner"
+        );
+        self.pending_owner = Some(new_owner.clone());
+        emit_governance_event(
+            "ownership_proposed",
+            near_sdk::serde_json::json!({
+                "current_owner": self.owner.to_string(),
+                "pending_owner": new_owner.to_string(),
+            }),
+        );
+    }
+
+    /// Cancel a pending ownership transfer (owner-only).
+    pub fn cancel_ownership_transfer(&mut self) {
+        self.require_owner();
+        let cancelled = self
+            .pending_owner
+            .take()
+            .expect("no pending ownership transfer");
+        emit_governance_event(
+            "ownership_transfer_cancelled",
+            near_sdk::serde_json::json!({
+                "current_owner": self.owner.to_string(),
+                "cancelled_owner": cancelled.to_string(),
+            }),
+        );
+    }
+
+    /// Accept a pending ownership transfer (proposed owner only).
+    /// Increments `ownership_epoch` (`checked_add`) so previous-epoch proposals
+    /// cannot execute. Preserves actual retained proposal storage accounting
+    /// (does NOT reset retained counts) and preserves `guardian`.
+    pub fn accept_ownership(&mut self) {
+        let pending = self
+            .pending_owner
+            .clone()
+            .expect("no pending ownership transfer");
+        require!(
+            env::predecessor_account_id() == pending,
+            "only the proposed owner may accept ownership"
+        );
+        self.pending_owner = None;
+        let old_owner = std::mem::replace(&mut self.owner, pending.clone());
+        self.ownership_epoch = self
+            .ownership_epoch
+            .checked_add(1)
+            .expect("ownership_epoch overflow");
+        emit_governance_event(
+            "ownership_transferred",
+            near_sdk::serde_json::json!({
+                "old_owner": old_owner.to_string(),
+                "new_owner": pending.to_string(),
+                "ownership_epoch": self.ownership_epoch,
+                "retained_proposal_count": self.proposals.len() as u64,
+            }),
+        );
+    }
+
+    /// Perform an immediate restrictive (non-increasing) policy update on an
+    /// **already registered** agent (owner-only).
+    ///
+    /// - Unregistered agents are rejected (initial registration requires
+    ///   `propose_register_agent` + timelock; no bootstrap bypass).
+    /// - Pure increases AND mixed restrictive+expansive updates are rejected
+    ///   (increases require `propose_limit_increase` + timelock).
+    /// - Strict reductions bump `agent_policy_version` (`checked_add`).
     pub fn set_policy(&mut self, agent_id: AccountId, per_tx_limit: U128, daily_cap: U128) {
         self.require_owner();
+        let existing = self
+            .policies
+            .get(&agent_id)
+            .cloned()
+            .expect("agent not registered; use propose_register_agent");
         require!(per_tx_limit.0 > 0, "per_tx_limit must be greater than 0");
         require!(
             per_tx_limit.0 <= daily_cap.0,
             "per_tx_limit must not exceed daily_cap"
         );
-
-        let paused = self.policies.get(&agent_id).map(|p| p.paused).unwrap_or(false);
+        require!(
+            per_tx_limit.0 <= existing.per_tx_limit.0 && daily_cap.0 <= existing.daily_cap.0,
+            "limit increases require a timelocked proposal"
+        );
+        let reduced =
+            per_tx_limit.0 < existing.per_tx_limit.0 || daily_cap.0 < existing.daily_cap.0;
         self.policies.insert(
-            agent_id,
+            agent_id.clone(),
             Policy {
                 per_tx_limit,
                 daily_cap,
-                paused,
+                paused: existing.paused,
             },
+        );
+        if reduced {
+            self.bump_agent_policy_version(&agent_id);
+            emit_governance_event(
+                "policy_reduced",
+                near_sdk::serde_json::json!({
+                    "agent_id": agent_id.to_string(),
+                    "per_tx_limit": per_tx_limit.0.to_string(),
+                    "daily_cap": daily_cap.0.to_string(),
+                    "policy_version": self.agent_policy_version(&agent_id),
+                }),
+            );
+        }
+    }
+
+    /// Direct destination additions are disabled in V2 Phase 2.1 to prevent
+    /// bypassing the timelock. Use `propose_add_destination` + `execute_proposal`.
+    pub fn add_destination(&mut self, _agent_id: AccountId, _destination: String) {
+        self.require_owner();
+        env::panic_str(
+            "adding destinations requires a timelocked proposal (use propose_add_destination)",
         );
     }
 
-    /// Allow `agent_id` to send to `destination`.
-    pub fn add_destination(&mut self, agent_id: AccountId, destination: String) {
-        self.require_owner();
-        self.allowlist
-            .insert(Self::allowlist_key(&agent_id, &destination));
-    }
-
-    /// Remove `destination` from `agent_id`'s allowlist.
+    /// Immediately remove `destination` from `agent_id`'s allowlist (owner-only).
+    /// Bumps `agent_policy_version` if removed so stale proposals cannot execute.
     pub fn remove_destination(&mut self, agent_id: AccountId, destination: String) {
         self.require_owner();
-        self.allowlist
-            .remove(&Self::allowlist_key(&agent_id, &destination));
+        let key = Self::allowlist_key(&agent_id, &destination);
+        let removed = self.allowlist.remove(&key);
+        if removed {
+            self.bump_agent_policy_version(&agent_id);
+            emit_governance_event(
+                "destination_removed",
+                near_sdk::serde_json::json!({
+                    "agent_id": agent_id.to_string(),
+                    "destination": destination.to_ascii_lowercase(),
+                    "policy_version": self.agent_policy_version(&agent_id),
+                }),
+            );
+        }
     }
 
     /// Pause or unpause an agent. Panics if the agent has no policy.
+    /// - Pausing (`paused == true`): owner OR guardian (immediate containment).
+    /// - Resuming (`paused == false`): owner ONLY.
+    /// Bumps `agent_policy_version` whenever the pause state actually changes.
     pub fn set_paused(&mut self, agent_id: AccountId, paused: bool) {
-        self.require_owner();
+        if paused {
+            self.require_owner_or_guardian();
+        } else {
+            self.require_owner();
+        }
         let mut policy = self
             .policies
             .get(&agent_id)
             .cloned()
             .expect("agent has no policy");
+        let changed = policy.paused != paused;
         policy.paused = paused;
-        self.policies.insert(agent_id, policy);
+        self.policies.insert(agent_id.clone(), policy);
+        if changed {
+            self.bump_agent_policy_version(&agent_id);
+        }
+        emit_governance_event(
+            if paused {
+                "agent_paused"
+            } else {
+                "agent_resumed"
+            },
+            near_sdk::serde_json::json!({
+                "agent_id": agent_id.to_string(),
+                "caller": env::predecessor_account_id().to_string(),
+                "changed": changed,
+                "policy_version": self.agent_policy_version(&agent_id),
+            }),
+        );
+    }
+
+    /// Immediately revoke an agent at the contract policy level (owner OR guardian).
+    ///
+    /// - Blocks all new `request_spend` calls immediately.
+    /// - Preserves all `nonce_claims`, `next_nonces`, `client_requests`,
+    ///   `requests`, `spend_windows`, `rate_windows`, and `audit_log` records.
+    /// - Does NOT invalidate previously issued Ethereum signatures or refund
+    ///   reservations; pending `on_sign` callbacks continue to settle safely.
+    /// - Reactivation requires a timelocked `propose_reactivate_agent` proposal.
+    /// - Note: contract-level revocation does NOT delete the external NEAR
+    ///   account's function-call access key; delete that key separately with
+    ///   `near account delete-key`.
+    pub fn revoke_agent(&mut self, agent_id: AccountId) {
+        self.require_owner_or_guardian();
+        require!(self.policies.contains_key(&agent_id), "agent has no policy");
+        let newly_revoked = self.revoked_agents.insert(agent_id.clone());
+        if newly_revoked {
+            self.revoked_agents_count = self
+                .revoked_agents_count
+                .checked_add(1)
+                .expect("revoked_agents_count overflow");
+            self.bump_agent_policy_version(&agent_id);
+        }
+        emit_governance_event(
+            "agent_revoked",
+            near_sdk::serde_json::json!({
+                "agent_id": agent_id.to_string(),
+                "caller": env::predecessor_account_id().to_string(),
+                "newly_revoked": newly_revoked,
+                "policy_version": self.agent_policy_version(&agent_id),
+            }),
+        );
+    }
+
+    /// Queue a timelocked proposal to register a brand-new agent (owner-only).
+    /// No implicit bootstrap bypass exists.
+    pub fn propose_register_agent(
+        &mut self,
+        agent_id: AccountId,
+        per_tx_limit: U128,
+        daily_cap: U128,
+    ) -> GovernanceProposal {
+        require!(
+            !self.policies.contains_key(&agent_id),
+            "agent is already registered"
+        );
+        require!(per_tx_limit.0 > 0, "per_tx_limit must be greater than 0");
+        require!(
+            per_tx_limit.0 <= daily_cap.0,
+            "per_tx_limit must not exceed daily_cap"
+        );
+        self.create_proposal(GovernanceAction::RegisterAgent {
+            agent_id,
+            per_tx_limit,
+            daily_cap,
+        })
+    }
+
+    /// Queue a timelocked proposal to change the global timelock delay (owner-only).
+    /// Scheduled using the **currently effective** `timelock_delay_nanos`; existing
+    /// proposals' `execute_after` timestamps remain immutable.
+    pub fn propose_timelock_delay(&mut self, delay_nanos: u64) -> GovernanceProposal {
+        require!(
+            (MIN_TIMELOCK_DELAY_NANOS..=MAX_TIMELOCK_DELAY_NANOS).contains(&delay_nanos),
+            "timelock delay out of allowed bounds"
+        );
+        require!(
+            delay_nanos != self.timelock_delay_nanos,
+            "proposed delay equals current delay"
+        );
+        self.create_proposal(GovernanceAction::SetTimelockDelay { delay_nanos })
+    }
+
+    /// Queue a timelocked proposal to add a validated destination (owner-only).
+    pub fn propose_add_destination(
+        &mut self,
+        agent_id: AccountId,
+        destination: String,
+    ) -> GovernanceProposal {
+        let canon = Self::canonical_destination(&destination).expect("invalid destination format");
+        require!(
+            !self
+                .allowlist
+                .contains(&Self::allowlist_key(&agent_id, &canon)),
+            "destination already allowlisted"
+        );
+        self.create_proposal(GovernanceAction::AddDestination {
+            agent_id,
+            destination: canon,
+        })
+    }
+
+    /// Queue a timelocked proposal to increase an agent's spending limits (owner-only).
+    pub fn propose_limit_increase(
+        &mut self,
+        agent_id: AccountId,
+        per_tx_limit: U128,
+        daily_cap: U128,
+    ) -> GovernanceProposal {
+        let existing = self
+            .policies
+            .get(&agent_id)
+            .cloned()
+            .expect("agent has no policy");
+        require!(per_tx_limit.0 > 0, "per_tx_limit must be greater than 0");
+        require!(
+            per_tx_limit.0 <= daily_cap.0,
+            "per_tx_limit must not exceed daily_cap"
+        );
+        require!(
+            per_tx_limit.0 > existing.per_tx_limit.0 || daily_cap.0 > existing.daily_cap.0,
+            "proposal must increase at least one limit"
+        );
+        self.create_proposal(GovernanceAction::IncreaseLimits {
+            agent_id,
+            per_tx_limit,
+            daily_cap,
+        })
+    }
+
+    /// Queue a timelocked proposal to reactivate a revoked agent (owner-only).
+    /// Reactivation never clears nonce claims, request IDs, rate counters, or audit history.
+    pub fn propose_reactivate_agent(&mut self, agent_id: AccountId) -> GovernanceProposal {
+        require!(self.policies.contains_key(&agent_id), "agent has no policy");
+        require!(
+            self.revoked_agents.contains(&agent_id),
+            "agent is not revoked"
+        );
+        self.create_proposal(GovernanceAction::ReactivateAgent { agent_id })
+    }
+
+    /// Execute a matured timelocked governance proposal (owner-only).
+    /// Revalidates ownership epoch, timelock expiry, strict policy/config version,
+    /// and action preconditions. Removes the executed record from persistent storage
+    /// while preserving monotonic `proposal_counter` and emitting a terminal NEP-297 event.
+    pub fn execute_proposal(&mut self, proposal_id: u64) -> GovernanceProposal {
+        self.require_owner();
+        let proposal = self
+            .proposals
+            .get(&proposal_id)
+            .cloned()
+            .expect("proposal not found");
+        require!(
+            proposal.status == ProposalStatus::Pending,
+            "proposal is not pending"
+        );
+        if let Some(reason) = self.proposal_invalidation_reason(&proposal) {
+            env::panic_str(&format!("proposal is stale or invalidated: {reason}"));
+        }
+        let now = env::block_timestamp();
+        require!(now >= proposal.execute_after, "timelock has not elapsed");
+
+        match &proposal.action {
+            GovernanceAction::RegisterAgent {
+                agent_id,
+                per_tx_limit,
+                daily_cap,
+            } => {
+                require!(
+                    !self.policies.contains_key(agent_id),
+                    "agent is already registered"
+                );
+                require!(per_tx_limit.0 > 0, "per_tx_limit must be greater than 0");
+                require!(
+                    per_tx_limit.0 <= daily_cap.0,
+                    "per_tx_limit must not exceed daily_cap"
+                );
+                self.policies.insert(
+                    agent_id.clone(),
+                    Policy {
+                        per_tx_limit: *per_tx_limit,
+                        daily_cap: *daily_cap,
+                        paused: false,
+                    },
+                );
+                self.bump_agent_policy_version(agent_id);
+            }
+            GovernanceAction::AddDestination {
+                agent_id,
+                destination,
+            } => {
+                let canon =
+                    Self::canonical_destination(destination).expect("invalid destination format");
+                let key = Self::allowlist_key(agent_id, &canon);
+                require!(
+                    !self.allowlist.contains(&key),
+                    "destination already allowlisted"
+                );
+                self.allowlist.insert(key);
+                self.bump_agent_policy_version(agent_id);
+            }
+            GovernanceAction::IncreaseLimits {
+                agent_id,
+                per_tx_limit,
+                daily_cap,
+            } => {
+                let mut policy = self
+                    .policies
+                    .get(agent_id)
+                    .cloned()
+                    .expect("agent has no policy");
+                require!(per_tx_limit.0 > 0, "per_tx_limit must be greater than 0");
+                require!(
+                    per_tx_limit.0 <= daily_cap.0,
+                    "per_tx_limit must not exceed daily_cap"
+                );
+                policy.per_tx_limit = *per_tx_limit;
+                policy.daily_cap = *daily_cap;
+                self.policies.insert(agent_id.clone(), policy);
+                self.bump_agent_policy_version(agent_id);
+            }
+            GovernanceAction::ReactivateAgent { agent_id } => {
+                require!(
+                    self.revoked_agents.contains(agent_id),
+                    "agent is not revoked"
+                );
+                self.revoked_agents.remove(agent_id);
+                self.revoked_agents_count = self.revoked_agents_count.saturating_sub(1);
+                self.bump_agent_policy_version(agent_id);
+            }
+            GovernanceAction::SetTimelockDelay { delay_nanos } => {
+                require!(
+                    (MIN_TIMELOCK_DELAY_NANOS..=MAX_TIMELOCK_DELAY_NANOS).contains(delay_nanos),
+                    "timelock delay out of allowed bounds"
+                );
+                self.timelock_delay_nanos = *delay_nanos;
+                self.global_config_version = self
+                    .global_config_version
+                    .checked_add(1)
+                    .expect("global_config_version overflow");
+            }
+        }
+
+        // Remove executed record from persistent storage; monotonic counter preserved.
+        self.remove_retained_proposal(proposal_id);
+        let mut executed = proposal;
+        executed.status = ProposalStatus::Executed;
+        emit_governance_event(
+            "proposal_executed",
+            near_sdk::serde_json::json!({
+                "proposal_id": proposal_id,
+                "action_kind": executed.action.kind(),
+                "agent_id": executed.action.agent_id().map(|a| a.to_string()),
+                "caller": env::predecessor_account_id().to_string(),
+                "ownership_epoch": self.ownership_epoch,
+                "global_config_version": self.global_config_version,
+                "new_agent_policy_version": executed.action.agent_id().map(|a| self.agent_policy_version(a)),
+            }),
+        );
+        executed
+    }
+
+    /// Cancel a retained pending governance proposal (owner OR guardian).
+    /// Removes the record from persistent storage while preserving monotonic
+    /// `proposal_counter` and emitting a terminal NEP-297 event.
+    pub fn cancel_proposal(&mut self, proposal_id: u64) -> GovernanceProposal {
+        self.require_owner_or_guardian();
+        let mut proposal = self
+            .remove_retained_proposal(proposal_id)
+            .expect("proposal not found");
+        proposal.status = ProposalStatus::Cancelled;
+        emit_governance_event(
+            "proposal_cancelled",
+            near_sdk::serde_json::json!({
+                "proposal_id": proposal_id,
+                "action_kind": proposal.action.kind(),
+                "agent_id": proposal.action.agent_id().map(|a| a.to_string()),
+                "caller": env::predecessor_account_id().to_string(),
+            }),
+        );
+        proposal
+    }
+
+    /// Permissionless maintenance cleanup of provably invalidated proposals.
+    ///
+    /// Callable by anyone — this grants zero governance, payment, policy, or
+    /// ownership authority and never deletes valid pending proposals, client
+    /// request IDs, nonce claims, or historical spending records.
+    ///
+    /// Both scan work (`<= MAX_RETAINED_PROPOSALS = 32`) and removal work
+    /// (`<= limit.min(MAX_PRUNE)`) are strictly bounded. Valid-before-invalid
+    /// ordering can never stall progress.
+    pub fn prune_invalidated(&mut self, limit: u64) -> u64 {
+        let max_remove = limit.min(MAX_PRUNE) as usize;
+        if max_remove == 0 {
+            return 0;
+        }
+        let mut to_remove: Vec<(u64, &'static str, &'static str, Option<String>)> = Vec::new();
+        for &id in self
+            .retained_proposal_ids
+            .iter()
+            .take(MAX_RETAINED_PROPOSALS as usize)
+        {
+            if to_remove.len() >= max_remove {
+                break;
+            }
+            if let Some(p) = self.proposals.get(&id) {
+                if let Some(reason) = self.proposal_invalidation_reason(p) {
+                    to_remove.push((
+                        id,
+                        p.action.kind(),
+                        reason,
+                        p.action.agent_id().map(|a| a.to_string()),
+                    ));
+                }
+            }
+        }
+        let caller = env::predecessor_account_id().to_string();
+        let removed_count = to_remove.len() as u64;
+        for (id, action_kind, reason, agent_id) in to_remove {
+            self.remove_retained_proposal(id);
+            emit_governance_event(
+                "proposal_invalidated_cleaned",
+                near_sdk::serde_json::json!({
+                    "proposal_id": id,
+                    "action_kind": action_kind,
+                    "agent_id": agent_id,
+                    "reason": reason,
+                    "caller": caller,
+                }),
+            );
+        }
+        removed_count
+    }
+
+    /// Owner-controlled monotonic nonce floor for recovery after out-of-band
+    /// transactions sent from the derived Ethereum address.
+    ///
+    /// Security note: raising the floor **does NOT** prove earlier signatures
+    /// are invalid or cannot execute — it only moves future sequential issuance
+    /// forward. Rejects `u64::MAX` to prevent irreversible lockout.
+    pub fn set_nonce_floor(&mut self, agent_id: AccountId, min_nonce: u64) {
+        self.require_owner();
+        require!(
+            min_nonce < u64::MAX,
+            "nonce floor must be less than u64::MAX"
+        );
+        let current_floor = self.nonce_floors.get(&agent_id).copied().unwrap_or(0);
+        let current_next = self.next_nonces.get(&agent_id).copied().unwrap_or(0);
+        require!(
+            min_nonce >= current_floor,
+            "nonce floor cannot be decreased"
+        );
+        require!(
+            min_nonce >= current_next,
+            "nonce floor cannot be below next sequential nonce"
+        );
+        self.nonce_floors.insert(agent_id.clone(), min_nonce);
+        self.next_nonces.insert(agent_id, min_nonce);
+    }
+
+    /// Mark a stuck `Signing` request as `SigningAmbiguous` after
+    /// `SIGNING_TIMEOUT_NANOS` has elapsed.
+    ///
+    /// Conservative guarantee: this **never** refunds the spending reservation
+    /// and **never** releases the nonce claim. A genuine late `on_sign` callback
+    /// with a valid signature may still advance `SigningAmbiguous -> Signed`.
+    pub fn mark_signing_ambiguous(&mut self, request_id: u64) -> RequestStatus {
+        self.require_owner();
+        let mut record = self
+            .requests
+            .get(&request_id)
+            .cloned()
+            .expect("request not found");
+        require!(
+            record.status == RequestStatus::Signing,
+            "only Signing requests may be marked ambiguous"
+        );
+        let now = env::block_timestamp();
+        let earliest = record.created_at.saturating_add(SIGNING_TIMEOUT_NANOS);
+        require!(now >= earliest, "signing timeout has not elapsed");
+
+        record.status = RequestStatus::SigningAmbiguous;
+        record.reason = Some(
+            "marked signing ambiguous after timeout; reservation, nonce, and MPC deposit stay encumbered"
+                .to_string(),
+        );
+        record.updated_at = now;
+        let reason = record.reason.clone();
+        let agent_id = record.agent_id.clone();
+        let dest = record.destination.clone();
+        let amount = record.amount;
+        self.requests.insert(request_id, record);
+        // NOTE: Do NOT decrement `pending_sign_count` here — marking ambiguous
+        // does not prove the attached 0.05 NEAR MPC deposit was returned.
+        // Only `on_sign` clears `mpc_deposit_encumbered` and decrements once.
+
+        env::log_str(&format!(
+            "mark_signing_ambiguous request_id={request_id} agent_id={agent_id} status=SigningAmbiguous deposit_encumbered=true"
+        ));
+        self.record_audit(&agent_id, &dest, amount, Decision::Blocked, reason);
+        RequestStatus::SigningAmbiguous
     }
 
     // ---------------------------------------------------------- spend requests
@@ -181,17 +1283,27 @@ impl Contract {
 
     /// Request a spend of `amount` to `destination` on behalf of the caller.
     ///
-    /// The agent is always the predecessor account — there is intentionally
-    /// no `agent_id` parameter, so one agent can never use another agent's
-    /// policy. This never panics for a policy violation: a blocked request
-    /// returns [`Decision::Blocked`] with an immediate value and still writes
-    /// an audit entry (a panic would revert state and the `Blocked` entry
-    /// would be lost).
+    /// **Breaking V1 → V2 change:** `client_request_id: String` is mandatory.
     ///
-    /// An allowed request reserves the spend, writes the audit entry, then
-    /// asks the MPC contract to sign a payload derived from this request.
-    /// The signature (or a refund of the reservation) is delivered through
-    /// [`Self::on_sign`].
+    /// Order of checks (zero persistent storage written for unregistered or
+    /// rate-limited callers):
+    /// 1. Registered policy exists (else log-only `Blocked`, 0 storage bytes).
+    /// 2. Per-agent rate limit (else log-only `Blocked`, 0 new audit entries).
+    /// 3. Valid `client_request_id` (`[A-Za-z0-9._:-]{1,128}`).
+    /// 4. Idempotency check against `client_requests` (detects exact duplicates
+    ///    vs. conflicting-parameter reuse).
+    /// 5. Agent not paused.
+    /// 6. `amount > 0`.
+    /// 7. Destination allowlisted (canonicalized lowercase).
+    /// 8. Destination format valid (`evm:0x` + 40 hex).
+    /// 9. Strict sequential Ethereum nonce (`nonce == expected_nonce`, no jumps,
+    ///    no `u64::MAX` poisoning, no duplicate claim).
+    /// 10. Prepaid gas >= `MIN_REQUEST_PREPAID_GAS` (360 TGas).
+    /// 11. Liquid NEAR reserve >= `SIGN_DEPOSIT_YOCTO + MIN_CONTRACT_RESERVE_YOCTO`.
+    /// 12. Valid EIP-1559 fee & gas (`gas_limit == 21_000`, `0 < max_fee`,
+    ///     `max_priority_fee <= max_fee`, `max_fee_total <= MAX_FEE_WEI`).
+    /// 13. Worst-case `amount + max_fee <= per_tx_limit`.
+    /// 14. `spent_today + amount + max_fee <= daily_cap`.
     #[allow(clippy::too_many_arguments)]
     pub fn request_spend(
         &mut self,
@@ -201,9 +1313,107 @@ impl Contract {
         max_fee_per_gas: U128,
         max_priority_fee_per_gas: U128,
         gas_limit: u64,
+        client_request_id: String,
     ) -> PromiseOrValue<SpendResult> {
         let agent_id = env::predecessor_account_id();
-        let day_index = env::block_timestamp() / NANOS_PER_DAY;
+        let now = env::block_timestamp();
+        let day_index = now / NANOS_PER_DAY;
+
+        // 1. Reject unregistered callers with ZERO persistent storage writes.
+        let policy = match self.policies.get(&agent_id).cloned() {
+            Some(p) => p,
+            None => {
+                let reason = "no policy for agent";
+                env::log_str(&format!(
+                    "request_spend decision=Blocked unregistered=true agent_id={agent_id} amount={} reason={reason}",
+                    amount.0
+                ));
+                return PromiseOrValue::Value(Self::blocked_result(reason));
+            }
+        };
+
+        // 2. Per-agent rate limit: UTC daily cap (100/day prototype) + per-minute cap (20/min).
+        // Counters saturate, never reset via policy/revocation/reactivation, and never
+        // append persistent audit entries when rate-limited.
+        let window_index = now / RATE_WINDOW_NANOS;
+        let existing_rate = self.rate_windows.get(&agent_id).copied();
+        let mut rate = match existing_rate {
+            Some(w) => {
+                let (req_count, audit_count) = if w.window_index == window_index {
+                    (w.request_count, w.blocked_audit_count)
+                } else {
+                    (0, 0)
+                };
+                let daily_count = if w.day_index == day_index {
+                    w.daily_request_count
+                } else {
+                    0
+                };
+                RateWindow {
+                    window_index,
+                    request_count: req_count,
+                    blocked_audit_count: audit_count,
+                    day_index,
+                    daily_request_count: daily_count,
+                }
+            }
+            None => RateWindow {
+                window_index,
+                request_count: 0,
+                blocked_audit_count: 0,
+                day_index,
+                daily_request_count: 0,
+            },
+        };
+        if rate.daily_request_count >= MAX_REQUESTS_PER_DAY {
+            let reason = "daily request limit exceeded";
+            env::log_str(&format!(
+                "request_spend decision=Blocked rate_limited=true daily_limited=true agent_id={agent_id} amount={} reason={reason}",
+                amount.0
+            ));
+            return PromiseOrValue::Value(Self::blocked_result(reason));
+        }
+        if rate.request_count >= MAX_REQUESTS_PER_WINDOW {
+            rate.daily_request_count = rate.daily_request_count.saturating_add(1);
+            if existing_rate.is_some() {
+                self.rate_windows.insert(agent_id.clone(), rate);
+            }
+            let reason = "rate limit exceeded";
+            env::log_str(&format!(
+                "request_spend decision=Blocked rate_limited=true agent_id={agent_id} amount={} reason={reason}",
+                amount.0
+            ));
+            return PromiseOrValue::Value(Self::blocked_result(reason));
+        }
+        rate.request_count = rate.request_count.saturating_add(1);
+        rate.daily_request_count = rate.daily_request_count.saturating_add(1);
+
+        // 3. Validate mandatory client_request_id.
+        if !Self::validate_client_request_id(&client_request_id) {
+            let reason = "invalid client_request_id";
+            self.record_blocked_bounded(&agent_id, &mut rate, &destination, amount, reason);
+            return PromiseOrValue::Value(Self::blocked_result(reason));
+        }
+
+        // 4. Bind client_request_id to canonical tx parameters.
+        let req_key = Self::client_request_key(&agent_id, &client_request_id);
+        let req_params_hash = Self::params_hash(
+            &destination,
+            amount,
+            nonce,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            gas_limit,
+        );
+        if let Some(existing) = self.client_requests.get(&req_key).cloned() {
+            let reason = if existing.params_hash == req_params_hash {
+                "duplicate client_request_id"
+            } else {
+                "client_request_id reused with conflicting parameters"
+            };
+            self.record_blocked_bounded(&agent_id, &mut rate, &destination, amount, reason);
+            return PromiseOrValue::Value(Self::blocked_result(reason));
+        }
 
         // Spent so far today; a stale window counts as zero.
         let spent_today: u128 = match self.spend_windows.get(&agent_id) {
@@ -211,188 +1421,466 @@ impl Contract {
             _ => 0,
         };
 
-        // Checked in order; stop at the first failure. The fee cap is last
-        // and is only reached when every earlier check passed.
-        let fee_reason: Option<&str> = match max_fee_per_gas.0.checked_mul(gas_limit as u128) {
-            Some(fee) if fee <= MAX_FEE_WEI => None,
-            _ => Some("fee exceeds max_fee_cap"),
-        };
+        // Strict sequential Ethereum nonce check.
+        let expected_nonce = self.get_next_nonce(agent_id.clone());
+        let nonce_key = Self::nonce_claim_key(&agent_id, nonce);
 
-        // Check in order; stop at the first failure.
-        let blocked_reason: Option<&str> = match self.policies.get(&agent_id).cloned() {
-            None => Some("no policy for agent"),
-            Some(policy) => {
-                if policy.paused {
-                    Some("agent is paused")
-                } else if amount.0 == 0 {
-                    Some("amount must be greater than zero")
-                } else if !self
-                    .allowlist
-                    .contains(&Self::allowlist_key(&agent_id, &destination))
-                {
-                    Some("destination not allowlisted")
-                } else if Self::parse_destination(&destination).is_none() {
-                    Some("invalid destination format")
-                } else if amount.0 > policy.per_tx_limit.0 {
-                    Some("exceeds per_tx_limit")
-                } else {
-                    match spent_today.checked_add(amount.0) {
-                        Some(new_total) if new_total <= policy.daily_cap.0 => None,
-                        _ => Some("exceeds daily_cap"), // over cap, or overflow
-                    }
-                }
+        // Validate EIP-1559 fee and gas parameters.
+        let fee_validation: Result<u128, &str> = if gas_limit != ETH_TRANSFER_GAS_LIMIT {
+            Err("invalid gas_limit")
+        } else if max_fee_per_gas.0 == 0 || max_priority_fee_per_gas.0 > max_fee_per_gas.0 {
+            Err("invalid fee parameters")
+        } else {
+            match max_fee_per_gas.0.checked_mul(gas_limit as u128) {
+                Some(fee) if fee <= MAX_FEE_WEI => Ok(fee),
+                _ => Err("fee exceeds max_fee_cap"),
             }
         };
-        let blocked_reason = blocked_reason.or(fee_reason);
 
-        match blocked_reason {
-            Some(reason) => {
-                self.record_audit(
-                    &agent_id,
-                    &destination,
-                    amount,
-                    Decision::Blocked,
-                    Some(reason.to_string()),
-                );
-                PromiseOrValue::Value(SpendResult {
-                    decision: Decision::Blocked,
-                    reason: Some(reason.to_string()),
-                    signature: None,
-                    payload_hash: None,
-                    unsigned_tx: None,
-                })
-            }
-            None => {
-                // Reserve the spend (window was validated above, so this
-                // add cannot overflow) and record the allowed decision.
-                let audit_id = self.audit_log.len() as u64;
-                let new_spent = spent_today.saturating_add(amount.0);
-                self.spend_windows.insert(
-                    agent_id.clone(),
-                    SpendWindow {
-                        day_index,
-                        spent: U128(new_spent),
-                    },
-                );
-                self.record_audit(&agent_id, &destination, amount, Decision::Allowed, None);
-
-                // The transaction is built here: `to`/`value`/`chain_id` /
-                // `data` cannot be influenced beyond the policy-checked
-                // destination and amount. Only nonce/fees/gas are agent
-                // supplied, and fees are capped above.
-                let (unsigned, hash) = Self::build_unsigned_tx(
-                    &destination,
-                    amount,
-                    nonce,
-                    max_fee_per_gas,
-                    max_priority_fee_per_gas,
-                    gas_limit,
+        // 5–14. Remaining governance, policy, nonce, gas, reserve, and cap checks.
+        let mut max_fee_val: u128 = 0;
+        let mut total_cost: u128 = amount.0;
+        let blocked_reason: Option<&str> = if self.global_paused {
+            Some("contract is globally paused")
+        } else if self.revoked_agents.contains(&agent_id) {
+            Some("agent is revoked")
+        } else if policy.paused {
+            Some("agent is paused")
+        } else if amount.0 == 0 {
+            Some("amount must be greater than zero")
+        } else if !self
+            .allowlist
+            .contains(&Self::allowlist_key(&agent_id, &destination))
+        {
+            Some("destination not allowlisted")
+        } else if Self::parse_destination(&destination).is_none() {
+            Some("invalid destination format")
+        } else if expected_nonce == u64::MAX {
+            Some("nonce space exhausted")
+        } else if nonce < expected_nonce {
+            Some("nonce already used or below floor")
+        } else if nonce > expected_nonce {
+            Some("nonce must be sequential")
+        } else if self.nonce_claims.contains_key(&nonce_key) {
+            Some("nonce already reserved or signed")
+        } else if env::prepaid_gas() < MIN_REQUEST_PREPAID_GAS {
+            Some("insufficient prepaid gas")
+        } else if self.available_near_for_new_sign()
+            < SIGN_DEPOSIT_YOCTO
+                .saturating_add(
+                    MAX_REQUEST_STORAGE_BYTES
+                        .saturating_mul(env::storage_byte_cost().as_yoctonear()),
                 )
-                .expect("destination was validated above");
-                let payload_hash = hex_bytes(&hash);
-                let unsigned_tx = hex_bytes(&unsigned);
-                let path = format!("evm-sepolia-{agent_id}");
-                let sign_args = near_sdk::serde_json::json!({
-                    "request": {
-                        "path": path,
-                        "payload_v2": { "Ecdsa": payload_hash.clone() },
-                        "domain_id": 0,
+                .saturating_add(MIN_CONTRACT_RESERVE_YOCTO)
+        {
+            Some("insufficient contract NEAR reserve")
+        } else {
+            match fee_validation {
+                Err(reason) => Some(reason),
+                Ok(max_fee) => match amount.0.checked_add(max_fee) {
+                    None => Some("exceeds per_tx_limit"),
+                    Some(cost) if cost > policy.per_tx_limit.0 => Some("exceeds per_tx_limit"),
+                    Some(cost) => {
+                        max_fee_val = max_fee;
+                        total_cost = cost;
+                        match spent_today.checked_add(cost) {
+                            Some(new_total) if new_total <= policy.daily_cap.0 => None,
+                            _ => Some("exceeds daily_cap"),
+                        }
                     }
-                });
-                let callback_args = near_sdk::serde_json::json!({
-                    "agent_id": agent_id.to_string(),
-                    "amount": amount.0.to_string(),
-                    "day_index": day_index,
-                    "audit_id": audit_id,
-                    "payload_hash": payload_hash,
-                    "unsigned_tx": unsigned_tx,
-                });
-
-                let mpc_account = self.mpc_account.clone();
-                PromiseOrValue::Promise(
-                    Promise::new(mpc_account)
-                        .function_call(
-                            "sign",
-                            sign_args.to_string().into_bytes(),
-                            NearToken::from_yoctonear(SIGN_DEPOSIT_YOCTO),
-                            SIGN_GAS,
-                        )
-                        .then(
-                            Promise::new(env::current_account_id()).function_call(
-                                "on_sign",
-                                callback_args.to_string().into_bytes(),
-                                NearToken::from_yoctonear(0),
-                                ON_SIGN_GAS,
-                            ),
-                        ),
-                )
+                },
             }
+        };
+
+        if let Some(reason) = blocked_reason {
+            self.record_blocked_bounded(&agent_id, &mut rate, &destination, amount, reason);
+            return PromiseOrValue::Value(Self::blocked_result(reason));
         }
+
+        // Persist updated rate window on accepted request.
+        self.rate_windows.insert(agent_id.clone(), rate);
+
+        // Canonicalize destination and construct unsigned EIP-1559 transaction.
+        let canon_dest =
+            Self::canonical_destination(&destination).expect("destination was validated above");
+        let (unsigned, hash) = Self::build_unsigned_tx(
+            &canon_dest,
+            amount,
+            nonce,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            gas_limit,
+        )
+        .expect("destination was validated above");
+        let payload_hash = hex_bytes(&hash);
+        let unsigned_tx = hex_bytes(&unsigned);
+
+        // Allocate unique monotonic request_id and audit_id.
+        let audit_id = self.audit_counter;
+        let request_id = self.request_counter;
+        self.request_counter = self
+            .request_counter
+            .checked_add(1)
+            .expect("request_counter overflow");
+
+        // Record idempotency binding, nonce claim, and advance strict sequential
+        // nonce BEFORE dispatching the MPC promise (safe across concurrent calls).
+        self.client_requests.insert(
+            req_key,
+            ClientRequestBinding {
+                request_id,
+                params_hash: req_params_hash,
+            },
+        );
+        self.nonce_claims.insert(nonce_key, request_id);
+        self.next_nonces
+            .insert(agent_id.clone(), nonce.saturating_add(1));
+        self.pending_sign_count = self
+            .pending_sign_count
+            .checked_add(1)
+            .expect("pending_sign_count overflow");
+
+        // Reserve worst-case total cost (`amount + max_fee`) synchronously in
+        // the current UTC day's authorization window.
+        let new_spent = spent_today
+            .checked_add(total_cost)
+            .expect("validated against daily_cap above");
+        self.spend_windows.insert(
+            agent_id.clone(),
+            SpendWindow {
+                day_index,
+                spent: U128(new_spent),
+            },
+        );
+
+        let record = RequestRecord {
+            id: request_id,
+            client_request_id,
+            agent_id: agent_id.clone(),
+            destination: canon_dest.clone(),
+            amount,
+            max_fee: U128(max_fee_val),
+            reserved: U128(total_cost),
+            evm_nonce: nonce,
+            status: RequestStatus::Signing,
+            broadcast_status: BroadcastStatus::NotBroadcast,
+            observed_tx_hash: None,
+            observed_by: None,
+            observation_verified: false,
+            reason: None,
+            day_index,
+            refunded: false,
+            mpc_deposit_encumbered: true,
+            audit_id,
+            payload_hash: Some(payload_hash.clone()),
+            unsigned_tx: Some(unsigned_tx.clone()),
+            signature: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.requests.insert(request_id, record);
+        self.record_audit(&agent_id, &canon_dest, amount, Decision::Allowed, None);
+
+        let path = format!("evm-sepolia-{agent_id}");
+        let sign_args = near_sdk::serde_json::json!({
+            "request": {
+                "path": path,
+                "payload_v2": { "Ecdsa": payload_hash.clone() },
+                "domain_id": 0,
+            }
+        });
+        let callback_args = near_sdk::serde_json::json!({
+            "agent_id": agent_id.to_string(),
+            "amount": amount.0.to_string(),
+            "reserved": total_cost.to_string(),
+            "day_index": day_index,
+            "audit_id": audit_id,
+            "request_id": request_id,
+            "destination": canon_dest,
+            "payload_hash": payload_hash,
+            "unsigned_tx": unsigned_tx,
+        });
+
+        let mpc_account = self.mpc_account.clone();
+        PromiseOrValue::Promise(
+            Promise::new(mpc_account)
+                .function_call(
+                    "sign",
+                    sign_args.to_string().into_bytes(),
+                    NearToken::from_yoctonear(SIGN_DEPOSIT_YOCTO),
+                    SIGN_GAS,
+                )
+                .then(Promise::new(env::current_account_id()).function_call(
+                    "on_sign",
+                    callback_args.to_string().into_bytes(),
+                    NearToken::from_yoctonear(0),
+                    ON_SIGN_GAS,
+                )),
+        )
     }
 
-    /// Chain Signatures callback for an allowed spend.
+    /// Chain Signatures callback using `env::promise_result_checked` for
+    /// conservative MPC failure handling.
     ///
-    /// On success returns the MPC signature. On failure refunds the daily
-    /// reservation (when the stored window is still for `day_index`) and
-    /// appends a `Blocked` audit entry.
+    /// Security guarantees:
+    /// - Protected by both `#[private]` and an explicit predecessor check.
+    /// - Strictly binds all callback args against `RequestRecord`; mismatches
+    ///   emit a `CRITICAL` log and fail closed without mutating state.
+    /// - **Never** refunds reservations or releases nonce claims on opaque
+    ///   `Err` or malformed `Successful` responses (moves to `SigningAmbiguous`).
+    /// - Legitimate late callbacks with a valid signature may advance
+    ///   `SigningAmbiguous -> Signed`.
+    /// - Duplicate callbacks return the cached `SpendResult` idempotently.
     #[private]
+    #[allow(clippy::too_many_arguments)]
     pub fn on_sign(
         &mut self,
         agent_id: AccountId,
         amount: U128,
+        reserved: U128,
         day_index: u64,
         audit_id: u64,
+        request_id: u64,
+        destination: String,
         payload_hash: String,
         unsigned_tx: String,
-        #[callback_result] result: Result<SignResult, PromiseError>,
     ) -> SpendResult {
-        match result {
-            Ok(signature) => SpendResult {
-                decision: Decision::Allowed,
-                reason: None,
-                signature: Some(signature),
-                payload_hash: Some(payload_hash),
-                unsigned_tx: Some(unsigned_tx),
-            },
-            Err(_) => {
-                if let Some(window) = self.spend_windows.get(&agent_id).cloned() {
-                    if window.day_index == day_index {
-                        let refunded = window.spent.0.saturating_sub(amount.0);
-                        self.spend_windows.insert(
-                            agent_id.clone(),
-                            SpendWindow {
-                                day_index: window.day_index,
-                                spent: U128(refunded),
-                            },
-                        );
-                    }
-                }
-                let destination = self
-                    .audit_log
-                    .iter()
-                    .find(|entry| entry.id == audit_id)
-                    .map(|entry| entry.destination.clone())
-                    .unwrap_or_default();
-                let reason = "sign failed, spend refunded".to_string();
-                self.record_audit(
-                    &agent_id,
-                    &destination,
-                    amount,
-                    Decision::Blocked,
-                    Some(reason.clone()),
-                );
-                SpendResult {
+        require!(
+            env::predecessor_account_id() == env::current_account_id(),
+            "on_sign is private to the contract"
+        );
+
+        let mut record = match self.requests.get(&request_id).cloned() {
+            Some(r) => r,
+            None => {
+                env::log_str(&format!(
+                    "CRITICAL: on_sign unknown request_id={request_id}"
+                ));
+                return SpendResult {
                     decision: Decision::Blocked,
-                    reason: Some(reason),
+                    reason: Some("unknown request id".to_string()),
                     signature: None,
                     payload_hash: Some(payload_hash),
                     unsigned_tx: Some(unsigned_tx),
+                };
+            }
+        };
+
+        let binding_ok = record.agent_id == agent_id
+            && record.destination == destination
+            && record.amount == amount
+            && record.reserved == reserved
+            && record.day_index == day_index
+            && record.audit_id == audit_id
+            && record.payload_hash.as_deref() == Some(payload_hash.as_str())
+            && record.unsigned_tx.as_deref() == Some(unsigned_tx.as_str());
+        if !binding_ok {
+            env::log_str(&format!(
+                "CRITICAL: on_sign binding mismatch request_id={request_id} agent_id={agent_id}"
+            ));
+            return SpendResult {
+                decision: Decision::Blocked,
+                reason: Some("callback binding mismatch".to_string()),
+                signature: None,
+                payload_hash: Some(payload_hash),
+                unsigned_tx: Some(unsigned_tx),
+            };
+        }
+
+        // Duplicate callback once Signed: always return cached Allowed result.
+        if record.status == RequestStatus::Signed {
+            return SpendResult {
+                decision: Decision::Allowed,
+                reason: record.reason.clone(),
+                signature: record.signature.clone(),
+                payload_hash: record.payload_hash.clone(),
+                unsigned_tx: record.unsigned_tx.clone(),
+            };
+        }
+
+        let was_signing = record.status == RequestStatus::Signing;
+        let now = env::block_timestamp();
+        let promise_outcome = if env::promise_results_count() == 1 {
+            env::promise_result_checked(0, MAX_MPC_RESPONSE_BYTES)
+        } else {
+            Err(near_sdk::PromiseError::Failed)
+        };
+
+        match promise_outcome {
+            Ok(bytes) => match near_sdk::serde_json::from_slice::<SignResult>(&bytes) {
+                Ok(signature) if Self::is_valid_sign_result(&signature) => {
+                    record.status = RequestStatus::Signed;
+                    record.signature = Some(signature.clone());
+                    record.reason = None;
+                    record.updated_at = now;
+                    if record.mpc_deposit_encumbered {
+                        record.mpc_deposit_encumbered = false;
+                        self.pending_sign_count = self.pending_sign_count.saturating_sub(1);
+                    }
+                    let evm_nonce = record.evm_nonce;
+                    self.requests.insert(request_id, record);
+                    env::log_str(&format!(
+                            "on_sign decision=Signed request_id={request_id} agent_id={agent_id} evm_nonce={evm_nonce}"
+                        ));
+                    SpendResult {
+                        decision: Decision::Allowed,
+                        reason: None,
+                        signature: Some(signature),
+                        payload_hash: Some(payload_hash),
+                        unsigned_tx: Some(unsigned_tx),
+                    }
                 }
+                _ => self.mark_ambiguous_from_callback(
+                    record,
+                    was_signing,
+                    now,
+                    "MPC response malformed or invalid; reservation and nonce kept locked",
+                ),
+            },
+            Err(_) => self.mark_ambiguous_from_callback(
+                record,
+                was_signing,
+                now,
+                "sign outcome ambiguous; reservation and nonce kept locked",
+            ),
+        }
+    }
+
+    /// Conservatively record an ambiguous MPC callback outcome without
+    /// refunding the reservation or releasing the nonce claim.
+    fn mark_ambiguous_from_callback(
+        &mut self,
+        mut record: RequestRecord,
+        was_signing: bool,
+        now: u64,
+        reason: &str,
+    ) -> SpendResult {
+        if was_signing {
+            record.status = RequestStatus::SigningAmbiguous;
+            record.reason = Some(reason.to_string());
+            record.updated_at = now;
+            if record.mpc_deposit_encumbered {
+                record.mpc_deposit_encumbered = false;
+                self.pending_sign_count = self.pending_sign_count.saturating_sub(1);
+            }
+            let request_id = record.id;
+            let agent_id = record.agent_id.clone();
+            let dest = record.destination.clone();
+            let amount = record.amount;
+            let payload_hash = record.payload_hash.clone();
+            let unsigned_tx = record.unsigned_tx.clone();
+            self.requests.insert(request_id, record);
+            env::log_str(&format!(
+                "on_sign decision=SigningAmbiguous request_id={request_id} agent_id={agent_id} reason={reason}"
+            ));
+            self.record_audit(
+                &agent_id,
+                &dest,
+                amount,
+                Decision::Blocked,
+                Some(reason.to_string()),
+            );
+            SpendResult {
+                decision: Decision::Blocked,
+                reason: Some(reason.to_string()),
+                signature: None,
+                payload_hash,
+                unsigned_tx,
+            }
+        } else {
+            // Already SigningAmbiguous (e.g. from owner mark_signing_ambiguous):
+            // if the MPC deposit was still encumbered, settle it strictly once now.
+            if record.mpc_deposit_encumbered {
+                record.mpc_deposit_encumbered = false;
+                self.pending_sign_count = self.pending_sign_count.saturating_sub(1);
+                let request_id = record.id;
+                let reason_out = record.reason.clone();
+                let payload_hash = record.payload_hash.clone();
+                let unsigned_tx = record.unsigned_tx.clone();
+                self.requests.insert(request_id, record);
+                return SpendResult {
+                    decision: Decision::Blocked,
+                    reason: reason_out,
+                    signature: None,
+                    payload_hash,
+                    unsigned_tx,
+                };
+            }
+            SpendResult {
+                decision: Decision::Blocked,
+                reason: record.reason,
+                signature: None,
+                payload_hash: record.payload_hash,
+                unsigned_tx: record.unsigned_tx,
             }
         }
     }
 
-    /// Append an audit entry for a spend request and log the decision.
+    /// Record an unverified off-chain broadcast observation for a `Signed` request.
+    ///
+    /// Strictly informational (`observation_verified = false`):
+    /// - Never refunds spending reservations or mutates `SpendWindow`.
+    /// - Never releases Ethereum nonce claims.
+    /// - Cannot change `RequestStatus`.
+    /// - Only `record.agent_id` or `self.owner` may call.
+    pub fn report_broadcast(
+        &mut self,
+        request_id: u64,
+        status: BroadcastStatus,
+        tx_hash: Option<String>,
+    ) -> BroadcastStatus {
+        let caller = env::predecessor_account_id();
+        let mut record = self
+            .requests
+            .get(&request_id)
+            .cloned()
+            .expect("request not found");
+
+        require!(
+            caller == record.agent_id || caller == self.owner,
+            "caller is not authorized to report broadcast status"
+        );
+        require!(
+            record.status == RequestStatus::Signed,
+            "broadcast observations are only valid for Signed requests"
+        );
+        if let Some(ref h) = tx_hash {
+            require!(Self::is_valid_tx_hash(h), "invalid tx_hash format");
+        }
+
+        let new_status = match (record.broadcast_status, status) {
+            (current, requested) if current == requested => current,
+            (BroadcastStatus::NotBroadcast, BroadcastStatus::BroadcastPending)
+            | (BroadcastStatus::NotBroadcast, BroadcastStatus::Confirmed)
+            | (BroadcastStatus::NotBroadcast, BroadcastStatus::Unknown)
+            | (BroadcastStatus::BroadcastPending, BroadcastStatus::Confirmed)
+            | (BroadcastStatus::BroadcastPending, BroadcastStatus::Unknown)
+            | (BroadcastStatus::Unknown, BroadcastStatus::BroadcastPending)
+            | (BroadcastStatus::Unknown, BroadcastStatus::Confirmed) => status,
+            _ => {
+                env::panic_str(&format!(
+                    "invalid broadcast observation transition from {:?} to {:?}",
+                    record.broadcast_status, status
+                ));
+            }
+        };
+
+        record.broadcast_status = new_status;
+        if let Some(h) = tx_hash {
+            record.observed_tx_hash = Some(h.to_ascii_lowercase());
+        }
+        record.observed_by = Some(caller);
+        record.observation_verified = false;
+        record.updated_at = env::block_timestamp();
+        self.requests.insert(request_id, record);
+
+        env::log_str(&format!(
+            "report_broadcast request_id={request_id} status={new_status:?} observation_verified=false"
+        ));
+        new_status
+    }
+
+    /// Append an audit entry using the decoupled monotonic `audit_counter`.
     fn record_audit(
         &mut self,
         agent_id: &AccountId,
@@ -401,7 +1889,11 @@ impl Contract {
         decision: Decision,
         reason: Option<String>,
     ) {
-        let id = self.audit_log.len() as u64;
+        let id = self.audit_counter;
+        self.audit_counter = self
+            .audit_counter
+            .checked_add(1)
+            .expect("audit_counter overflow");
         let timestamp = env::block_timestamp();
         env::log_str(&format!(
             "request_spend decision={decision:?} agent_id={agent_id} destination={destination} amount={} reason={reason:?}",
@@ -421,18 +1913,62 @@ impl Contract {
     // ------------------------------------------------------------- views
     // -------------------------------------------------------------
 
+    /// Returns the request record for `request_id`, if it exists.
+    pub fn get_request(&self, request_id: u64) -> Option<RequestRecord> {
+        self.requests.get(&request_id).cloned()
+    }
+
+    /// Look up the request created for a `(agent_id, client_request_id)` pair.
+    pub fn get_request_by_client_id(
+        &self,
+        agent_id: AccountId,
+        client_request_id: String,
+    ) -> Option<RequestRecord> {
+        let binding = self
+            .client_requests
+            .get(&Self::client_request_key(&agent_id, &client_request_id))
+            .cloned()?;
+        self.requests.get(&binding.request_id).cloned()
+    }
+
+    /// Whether `nonce` is currently claimed by a `Signing`, `Signed`, or
+    /// `SigningAmbiguous` request for `agent_id`.
+    pub fn is_nonce_claimed(&self, agent_id: AccountId, nonce: u64) -> bool {
+        self.nonce_claims
+            .contains_key(&Self::nonce_claim_key(&agent_id, nonce))
+    }
+
+    /// Owner-configured minimum accepted Ethereum nonce for `agent_id`.
+    pub fn get_nonce_floor(&self, agent_id: AccountId) -> u64 {
+        self.nonce_floors.get(&agent_id).copied().unwrap_or(0)
+    }
+
+    /// Next required strict sequential Ethereum nonce for `agent_id`.
+    /// Accounts immediately for in-flight (`Signing`) requests.
+    pub fn get_next_nonce(&self, agent_id: AccountId) -> u64 {
+        let floor = self.get_nonce_floor(agent_id.clone());
+        let next = self.next_nonces.get(&agent_id).copied().unwrap_or(0);
+        floor.max(next)
+    }
+
+    /// Current count of requests in `RequestStatus::Signing`.
+    pub fn get_pending_sign_count(&self) -> u64 {
+        self.pending_sign_count
+    }
+
     /// The spend policy for `agent_id`, if one is set.
     pub fn get_policy(&self, agent_id: AccountId) -> Option<Policy> {
         self.policies.get(&agent_id).cloned()
     }
 
-    /// Whether `agent_id` may send to `destination`.
+    /// Whether `agent_id` may send to `destination` (case-insensitive hex).
     pub fn is_destination_allowed(&self, agent_id: AccountId, destination: String) -> bool {
         self.allowlist
             .contains(&Self::allowlist_key(&agent_id, &destination))
     }
 
-    /// Amount `agent_id` has spent today; 0 if no window or the day changed.
+    /// Amount `agent_id` has reserved/spent today (includes worst-case gas fees);
+    /// 0 if no window or the UTC day changed.
     pub fn get_spent_today(&self, agent_id: AccountId) -> U128 {
         let day_index = env::block_timestamp() / NANOS_PER_DAY;
         match self.spend_windows.get(&agent_id) {
@@ -441,19 +1977,95 @@ impl Contract {
         }
     }
 
-    /// Audit entries starting at `from_index`, up to `limit` of them.
+    /// Total number of entries in the append-only audit log.
+    pub fn get_audit_log_len(&self) -> u64 {
+        self.audit_log.len() as u64
+    }
+
+    /// Audit entries starting at `from_index`, up to `limit` of them (`O(limit)`).
     pub fn get_audit_log(&self, from_index: u64, limit: u64) -> Vec<AuditEntry> {
-        self.audit_log
-            .iter()
-            .skip(from_index as usize)
-            .take(limit as usize)
-            .cloned()
-            .collect()
+        let len = self.audit_log.len() as u64;
+        if from_index >= len || limit == 0 {
+            return Vec::new();
+        }
+        let end = from_index.saturating_add(limit).min(len);
+        let mut out = Vec::with_capacity((end - from_index) as usize);
+        for idx in from_index..end {
+            if let Some(entry) = self.audit_log.get(idx as u32) {
+                out.push(entry.clone());
+            }
+        }
+        out
     }
 
     /// The account that owns the fence.
     pub fn get_owner(&self) -> AccountId {
         self.owner.clone()
+    }
+
+    /// Snapshot of governance state (owner, pending owner, guardian, global
+    /// pause, timelock delay, epochs/versions, actual retained vs. live proposal counts).
+    pub fn get_governance_status(&self) -> GovernanceStatus {
+        GovernanceStatus {
+            owner: self.owner.clone(),
+            pending_owner: self.pending_owner.clone(),
+            guardian: self.guardian.clone(),
+            global_paused: self.global_paused,
+            timelock_delay_nanos: self.timelock_delay_nanos,
+            ownership_epoch: self.ownership_epoch,
+            global_config_version: self.global_config_version,
+            pending_proposal_count: self.live_pending_proposal_count(),
+            retained_proposal_count: self.proposals.len() as u64,
+            agent_retained_proposal_count: self.total_agent_retained_proposal_count(),
+            max_retained_proposals: MAX_RETAINED_PROPOSALS,
+            max_agent_retained_proposals: MAX_AGENT_RETAINED_PROPOSALS,
+            max_pending_proposals_per_agent: MAX_PENDING_PROPOSALS_PER_AGENT,
+            revoked_agents_count: self.revoked_agents_count,
+        }
+    }
+
+    /// Whether `agent_id` has been revoked at the contract policy level.
+    pub fn is_agent_revoked(&self, agent_id: AccountId) -> bool {
+        self.revoked_agents.contains(&agent_id)
+    }
+
+    /// Look up a retained governance proposal by ID (returns `None` after
+    /// execution, cancellation, or invalidated cleanup).
+    pub fn get_proposal(&self, proposal_id: u64) -> Option<GovernanceProposal> {
+        self.proposals.get(&proposal_id).cloned()
+    }
+
+    /// Return valid pending proposals by iterating only the bounded
+    /// `retained_proposal_ids` index (`O(retained)`, max 32).
+    pub fn get_pending_proposals(&self, from_id: u64, limit: u64) -> Vec<GovernanceProposal> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let max_items = limit.min(MAX_RETAINED_PROPOSALS) as usize;
+        let mut out = Vec::new();
+        for &id in &self.retained_proposal_ids {
+            if id < from_id {
+                continue;
+            }
+            if let Some(p) = self.proposals.get(&id) {
+                if self.proposal_invalidation_reason(p).is_none() {
+                    out.push(p.clone());
+                }
+            }
+        }
+        out.sort_by_key(|p| p.id);
+        out.truncate(max_items);
+        out
+    }
+
+    /// Read-only view of an agent's current daily and minute request counters.
+    pub fn get_rate_window(&self, agent_id: AccountId) -> Option<RateWindow> {
+        self.rate_windows.get(&agent_id).copied()
+    }
+
+    /// Read-only view of an agent's current strict policy version.
+    pub fn get_agent_policy_version(&self, agent_id: AccountId) -> u64 {
+        self.agent_policy_version(&agent_id)
     }
 
     /// The Chain Signatures MPC contract.
@@ -493,23 +2105,64 @@ fn hex_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use near_sdk::test_utils::VMContextBuilder;
-    use near_sdk::testing_env;
+    use near_sdk::test_utils::{testing_env_with_promise_results, VMContextBuilder};
+    use near_sdk::{testing_env, PromiseResult};
+
+    const DEFAULT_MAX_FEE_PER_GAS: u128 = 1_000_000_000;
+    const DEFAULT_FEE_WEI: u128 = DEFAULT_MAX_FEE_PER_GAS * (ETH_TRANSFER_GAS_LIMIT as u128);
+    const ONE_ETH: u128 = 1_000_000_000_000_000_000;
+    const EVM_DEST: &str = "evm:0x1111111111111111111111111111111111111111";
+    const EVM_DEST_MIXED: &str = "evm:0xAbCdEf1111111111111111111111111111111111";
+    const EVM_DEST_LOWER: &str = "evm:0xabcdef1111111111111111111111111111111111";
+    const TX_HASH: &str = "0x388bc60903b143229dfdd9b3000c10b0a051d3a61668e340aaa7d45799608126";
+    const T: u64 = NANOS_PER_DAY * 3;
+    const DEFAULT_BALANCE_NEAR: u128 = 10;
 
     fn ctx(predecessor: &str) {
         ctx_at(predecessor, 0);
     }
 
     fn ctx_at(predecessor: &str, block_timestamp: u64) {
+        ctx_with_gas_and_balance(
+            predecessor,
+            block_timestamp,
+            Gas::from_tgas(400),
+            NearToken::from_near(DEFAULT_BALANCE_NEAR),
+        );
+    }
+
+    fn ctx_with_gas_and_balance(
+        predecessor: &str,
+        block_timestamp: u64,
+        prepaid_gas: Gas,
+        account_balance: NearToken,
+    ) {
         let mut builder = VMContextBuilder::new();
         builder
             .current_account_id("fence.near".parse().unwrap())
             .predecessor_account_id(predecessor.parse().unwrap())
-            .block_timestamp(block_timestamp);
+            .block_timestamp(block_timestamp)
+            .prepaid_gas(prepaid_gas)
+            .account_balance(account_balance);
         testing_env!(builder.build());
     }
 
-    /// Build a fence with `predecessor` as the current caller.
+    fn ctx_with_promise_result(
+        predecessor: &str,
+        block_timestamp: u64,
+        promise_result: PromiseResult,
+    ) {
+        let mut builder = VMContextBuilder::new();
+        let context = builder
+            .current_account_id("fence.near".parse().unwrap())
+            .predecessor_account_id(predecessor.parse().unwrap())
+            .block_timestamp(block_timestamp)
+            .prepaid_gas(Gas::from_tgas(400))
+            .account_balance(NearToken::from_near(DEFAULT_BALANCE_NEAR))
+            .build();
+        testing_env_with_promise_results(context, promise_result);
+    }
+
     fn fence_as(predecessor: &str) -> Contract {
         ctx(predecessor);
         Contract::new(
@@ -518,12 +2171,48 @@ mod tests {
         )
     }
 
-    /// The happy path: the owner is the caller.
     fn fence() -> Contract {
         fence_as("owner.near")
     }
 
-    /// Unwrap a `Blocked` immediate result, panicking otherwise.
+    fn account(name: &str) -> AccountId {
+        name.parse().unwrap()
+    }
+
+    fn register_agent_via_timelock(c: &mut Contract, agent: &AccountId, per_tx: u128, daily: u128) {
+        let base = env::block_timestamp();
+        let prop = c.propose_register_agent(agent.clone(), U128(per_tx), U128(daily));
+        ctx_at("owner.near", prop.execute_after);
+        c.execute_proposal(prop.id);
+        ctx_at("owner.near", base);
+    }
+
+    fn approve_destination_via_timelock(c: &mut Contract, agent: &AccountId, dest: &str) {
+        let base = env::block_timestamp();
+        let prop = c.propose_add_destination(agent.clone(), dest.to_string());
+        ctx_at("owner.near", prop.execute_after);
+        c.execute_proposal(prop.id);
+        ctx_at("owner.near", base);
+    }
+
+    fn increase_limits_via_timelock(
+        c: &mut Contract,
+        agent: &AccountId,
+        per_tx: u128,
+        daily: u128,
+    ) {
+        let base = env::block_timestamp();
+        let prop = c.propose_limit_increase(agent.clone(), U128(per_tx), U128(daily));
+        ctx_at("owner.near", prop.execute_after);
+        c.execute_proposal(prop.id);
+        ctx_at("owner.near", base);
+    }
+
+    fn setup_agent(c: &mut Contract, agent: &AccountId, per_tx: u128, daily: u128, dest: &str) {
+        register_agent_via_timelock(c, agent, per_tx, daily);
+        approve_destination_via_timelock(c, agent, dest);
+    }
+
     fn unwrap_value(result: PromiseOrValue<SpendResult>) -> SpendResult {
         match result {
             PromiseOrValue::Value(value) => value,
@@ -531,7 +2220,6 @@ mod tests {
         }
     }
 
-    /// Assert an allowed result is the MPC promise chain.
     fn assert_promise(result: &PromiseOrValue<SpendResult>) {
         assert!(
             matches!(result, PromiseOrValue::Promise(_)),
@@ -539,100 +2227,760 @@ mod tests {
         );
     }
 
-    const EVM_DEST: &str = "evm:0x1111111111111111111111111111111111111111";
-
-    /// Call `request_spend` with sane default tx parameters.
-    fn spend(c: &mut Contract, dest: String, amount: u128) -> PromiseOrValue<SpendResult> {
-        c.request_spend(dest, U128(amount), 0, U128(1_000_000_000), U128(0), 21_000)
+    fn spend_req(
+        c: &mut Contract,
+        dest: &str,
+        amount: u128,
+        nonce: u64,
+        client_request_id: &str,
+    ) -> PromiseOrValue<SpendResult> {
+        c.request_spend(
+            dest.to_string(),
+            U128(amount),
+            nonce,
+            U128(DEFAULT_MAX_FEE_PER_GAS),
+            U128(0),
+            ETH_TRANSFER_GAS_LIMIT,
+            client_request_id.to_string(),
+        )
     }
 
-    fn account(name: &str) -> AccountId {
-        name.parse().unwrap()
+    fn valid_sig() -> SignResult {
+        SignResult {
+            big_r: audit::AffinePoint {
+                affine_point: "02cfa6fa7ae95777205bc042299689b3d1ceb215e648363a5c10be38fe89165dde"
+                    .to_string(),
+            },
+            s: audit::Scalar {
+                scalar: "56f85e0d041dba12fc4362f7a51f2f9f5aa3308700113f326e38082427a667f6"
+                    .to_string(),
+            },
+            recovery_id: 1,
+        }
     }
+
+    fn deliver_callback(
+        c: &mut Contract,
+        request_id: u64,
+        at_timestamp: u64,
+        promise_result: PromiseResult,
+    ) -> SpendResult {
+        let rec = c
+            .get_request(request_id)
+            .expect("request record must exist");
+        ctx_with_promise_result("fence.near", at_timestamp, promise_result);
+        c.on_sign(
+            rec.agent_id,
+            rec.amount,
+            rec.reserved,
+            rec.day_index,
+            rec.audit_id,
+            rec.id,
+            rec.destination,
+            rec.payload_hash.unwrap(),
+            rec.unsigned_tx.unwrap(),
+        )
+    }
+
+    // --------------------------------------------------------- core tests
 
     #[test]
     fn only_owner_can_call_admin_methods() {
         let agent = account("agent.near");
-
-        // set_policy
         let mut c = fence_as("attacker.near");
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.set_policy(agent.clone(), U128(10), U128(100));
-        }));
-        assert!(r.is_err(), "non-owner must not set_policy");
-
-        // add_destination
-        let mut c = fence_as("attacker.near");
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            c.add_destination(agent.clone(), "dest.near".to_string());
-        }));
-        assert!(r.is_err(), "non-owner must not add_destination");
-
-        // remove_destination
-        let mut c = fence_as("attacker.near");
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            c.remove_destination(agent.clone(), "dest.near".to_string());
-        }));
-        assert!(r.is_err(), "non-owner must not remove_destination");
-
-        // set_paused (needs an existing policy, so create one as owner first)
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.add_destination(agent.clone(), EVM_DEST.to_string());
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.remove_destination(agent.clone(), EVM_DEST.to_string());
+        }))
+        .is_err());
         let mut c = fence();
-        c.set_policy(agent.clone(), U128(10), U128(100));
+        register_agent_via_timelock(&mut c, &agent, 10, 100);
         ctx("attacker.near");
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.set_paused(agent.clone(), true);
-        }));
-        assert!(r.is_err(), "non-owner must not set_paused");
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_nonce_floor(agent.clone(), 5);
+        }))
+        .is_err());
     }
 
     #[test]
     fn set_policy_rejects_invalid_limits() {
         let mut c = fence();
         let agent = account("agent.near");
-
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_register_agent(agent.clone(), U128(0), U128(100));
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_register_agent(agent.clone(), U128(101), U128(100));
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.set_policy(agent.clone(), U128(0), U128(100));
-        }));
-        assert!(r.is_err(), "per_tx_limit == 0 must be rejected");
-
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.set_policy(agent.clone(), U128(101), U128(100));
-        }));
-        assert!(r.is_err(), "per_tx_limit > daily_cap must be rejected");
-
+        }))
+        .is_err());
         assert!(c.get_policy(agent).is_none());
     }
 
     #[test]
-    fn add_and_remove_destination() {
+    fn add_and_remove_destination_canonicalizes_case() {
         let mut c = fence();
         let agent = account("agent.near");
-        let dest = EVM_DEST.to_string();
-
-        assert!(!c.is_destination_allowed(agent.clone(), dest.clone()));
-        c.add_destination(agent.clone(), dest.clone());
-        assert!(c.is_destination_allowed(agent.clone(), dest.clone()));
-        c.remove_destination(agent.clone(), dest.clone());
-        assert!(!c.is_destination_allowed(agent.clone(), dest.clone()));
+        approve_destination_via_timelock(&mut c, &agent, EVM_DEST_MIXED);
+        assert!(c.is_destination_allowed(agent.clone(), EVM_DEST_LOWER.to_string()));
+        c.remove_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        assert!(!c.is_destination_allowed(agent.clone(), EVM_DEST_MIXED.to_string()));
+        // Direct add_destination bypass must remain blocked.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.add_destination(agent, EVM_DEST_MIXED.to_string());
+        }))
+        .is_err());
     }
 
     #[test]
     fn set_paused_toggles_and_panics_for_unknown_agent() {
         let mut c = fence();
         let agent = account("agent.near");
-
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.set_paused(account("unknown.near"), true);
-        }));
-        assert!(r.is_err(), "set_paused must panic for an agent with no policy");
-
-        c.set_policy(agent.clone(), U128(10), U128(100));
-        assert!(!c.get_policy(agent.clone()).unwrap().paused);
+        }))
+        .is_err());
+        register_agent_via_timelock(&mut c, &agent, 10, 100);
         c.set_paused(agent.clone(), true);
         assert!(c.get_policy(agent.clone()).unwrap().paused);
         c.set_paused(agent.clone(), false);
-        assert!(!c.get_policy(agent.clone()).unwrap().paused);
+        assert!(!c.get_policy(agent).unwrap().paused);
     }
+
+    #[test]
+    fn unregistered_caller_writes_zero_persistent_storage() {
+        let mut c = fence();
+        ctx_at("stranger.near", T);
+        let before = env::storage_usage();
+        let v = unwrap_value(spend_req(&mut c, EVM_DEST, 10, 0, "unreg-1"));
+        let after = env::storage_usage();
+        assert_eq!(v.decision, Decision::Blocked);
+        assert_eq!(v.reason.as_deref(), Some("no policy for agent"));
+        assert_eq!(after, before, "unregistered caller must write 0 bytes");
+        assert_eq!(c.get_audit_log_len(), 0);
+    }
+
+    #[test]
+    fn mandatory_client_request_id_binds_params_and_blocks_duplicates() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        ctx_at("agent.near", T);
+        for bad in [
+            "",
+            "bad|id",
+            "has space",
+            &"x".repeat(MAX_CLIENT_REQUEST_ID_LEN + 1),
+        ] {
+            let v = unwrap_value(spend_req(&mut c, EVM_DEST, 10, 0, bad));
+            assert_eq!(v.reason.as_deref(), Some("invalid client_request_id"));
+        }
+
+        // Valid request with nonce 0.
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "inv-1042"));
+        assert_eq!(c.get_next_nonce(agent.clone()), 1);
+
+        // Exact retry (same params) -> duplicate client_request_id.
+        let dup = unwrap_value(spend_req(&mut c, EVM_DEST, 100, 0, "inv-1042"));
+        assert_eq!(dup.reason.as_deref(), Some("duplicate client_request_id"));
+
+        // Reuse same ID with conflicting amount -> explicit conflict rejection.
+        let conflict = unwrap_value(spend_req(&mut c, EVM_DEST, 200, 1, "inv-1042"));
+        assert_eq!(
+            conflict.reason.as_deref(),
+            Some("client_request_id reused with conflicting parameters")
+        );
+        assert_eq!(c.get_spent_today(agent), U128(100 + DEFAULT_FEE_WEI));
+    }
+
+    #[test]
+    fn strict_sequential_nonce_blocks_jumps_u64_max_and_tracks_in_flight() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        ctx_at("agent.near", T);
+        // Arbitrary jumps blocked (prevents nonce gaps & u64::MAX poisoning).
+        let jump = unwrap_value(spend_req(&mut c, EVM_DEST, 10, 5, "jump-5"));
+        assert_eq!(jump.reason.as_deref(), Some("nonce must be sequential"));
+        let poison = unwrap_value(spend_req(&mut c, EVM_DEST, 10, u64::MAX, "poison"));
+        assert_eq!(poison.reason.as_deref(), Some("nonce must be sequential"));
+
+        // Nonce 0 accepted; get_next_nonce IMMEDIATELY advances to 1 while Signing!
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "seq-0"));
+        assert_eq!(c.get_next_nonce(agent.clone()), 1);
+        assert_eq!(c.get_pending_sign_count(), 1);
+
+        // Reusing nonce 0 while in-flight blocked.
+        let reuse = unwrap_value(spend_req(&mut c, EVM_DEST, 100, 0, "seq-0-b"));
+        assert_eq!(
+            reuse.reason.as_deref(),
+            Some("nonce already used or below floor")
+        );
+
+        // Next sequential nonce 1 accepted immediately (in a new transaction context).
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 1, "seq-1"));
+        assert_eq!(c.get_next_nonce(agent), 2);
+        assert_eq!(c.get_pending_sign_count(), 2);
+    }
+
+    #[test]
+    fn set_nonce_floor_rejects_u64_max_and_decrease() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
+
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_nonce_floor(agent.clone(), u64::MAX);
+        }))
+        .is_err());
+
+        c.set_nonce_floor(agent.clone(), 5);
+        assert_eq!(c.get_next_nonce(agent.clone()), 5);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_nonce_floor(agent.clone(), 4);
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn ambiguous_mpc_failure_and_malformed_response_never_refund_or_release_nonce() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        // Request 0: opaque PromiseResult::Failed (e.g. yield timeout).
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "amb-0"));
+        let r0 = deliver_callback(&mut c, 0, T, PromiseResult::Failed);
+        assert_eq!(r0.decision, Decision::Blocked);
+        assert_eq!(
+            r0.reason.as_deref(),
+            Some("sign outcome ambiguous; reservation and nonce kept locked")
+        );
+        assert_eq!(
+            c.get_request(0).unwrap().status,
+            RequestStatus::SigningAmbiguous
+        );
+        assert!(!c.get_request(0).unwrap().refunded);
+        assert!(c.is_nonce_claimed(agent.clone(), 0));
+        assert_eq!(
+            c.get_spent_today(agent.clone()),
+            U128(100 + DEFAULT_FEE_WEI)
+        );
+        assert_eq!(c.get_pending_sign_count(), 0);
+
+        // Request 1: Successful receipt with malformed JSON (SIGNATURE_PRODUCED!).
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 200, 1, "amb-1"));
+        let r1 = deliver_callback(
+            &mut c,
+            1,
+            T,
+            PromiseResult::Successful(b"{not-json".to_vec()),
+        );
+        assert_eq!(r1.decision, Decision::Blocked);
+        assert_eq!(
+            c.get_request(1).unwrap().status,
+            RequestStatus::SigningAmbiguous
+        );
+        assert!(c.is_nonce_claimed(agent.clone(), 1));
+        assert_eq!(
+            c.get_spent_today(agent.clone()),
+            U128(300 + 2 * DEFAULT_FEE_WEI)
+        );
+
+        // Duplicate Failed callback on request 0 stays idempotent (no double audit).
+        let audit_before = c.get_audit_log_len();
+        let r0_dup = deliver_callback(&mut c, 0, T, PromiseResult::Failed);
+        assert_eq!(r0_dup.decision, Decision::Blocked);
+        assert_eq!(c.get_audit_log_len(), audit_before);
+
+        // Legitimate LATE callback with valid signature resolves SigningAmbiguous -> Signed!
+        let sig_bytes = near_sdk::serde_json::to_vec(&valid_sig()).unwrap();
+        let late_ok = deliver_callback(&mut c, 0, T, PromiseResult::Successful(sig_bytes));
+        assert_eq!(late_ok.decision, Decision::Allowed);
+        assert_eq!(late_ok.signature, Some(valid_sig()));
+        assert_eq!(c.get_request(0).unwrap().status, RequestStatus::Signed);
+        assert!(c.is_nonce_claimed(agent, 0));
+    }
+
+    #[test]
+    fn owner_mark_signing_ambiguous_respects_timeout_and_preserves_locks() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
+
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "stuck-0"));
+
+        // Premature mark fails.
+        ctx_at("owner.near", T + SIGNING_TIMEOUT_NANOS - 1);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.mark_signing_ambiguous(0);
+        }))
+        .is_err());
+
+        // Non-owner fails even after timeout.
+        ctx_at("attacker.near", T + SIGNING_TIMEOUT_NANOS);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.mark_signing_ambiguous(0);
+        }))
+        .is_err());
+
+        // Owner marks ambiguous after timeout — reservation, nonce, AND MPC
+        // deposit encumbrance ALL STAY LOCKED until `on_sign` actually executes!
+        ctx_at("owner.near", T + SIGNING_TIMEOUT_NANOS);
+        assert_eq!(c.mark_signing_ambiguous(0), RequestStatus::SigningAmbiguous);
+        assert_eq!(
+            c.get_spent_today(agent.clone()),
+            U128(100 + DEFAULT_FEE_WEI)
+        );
+        assert!(c.is_nonce_claimed(agent, 0));
+        assert_eq!(c.get_pending_sign_count(), 1);
+        assert!(c.get_request(0).unwrap().mpc_deposit_encumbered);
+
+        // Late valid callback settles deposit strictly once and resolves Signed!
+        let sig_bytes = near_sdk::serde_json::to_vec(&valid_sig()).unwrap();
+        let late = deliver_callback(
+            &mut c,
+            0,
+            T + SIGNING_TIMEOUT_NANOS + 10,
+            PromiseResult::Successful(sig_bytes),
+        );
+        assert_eq!(late.decision, Decision::Allowed);
+        assert_eq!(c.get_request(0).unwrap().status, RequestStatus::Signed);
+        assert_eq!(c.get_pending_sign_count(), 0);
+        assert!(!c.get_request(0).unwrap().mpc_deposit_encumbered);
+
+        // Duplicate late callback does NOT decrement pending_sign_count again.
+        let _ = deliver_callback(
+            &mut c,
+            0,
+            T + SIGNING_TIMEOUT_NANOS + 20,
+            PromiseResult::Failed,
+        );
+        assert_eq!(c.get_pending_sign_count(), 0);
+        assert_eq!(c.get_request(0).unwrap().status, RequestStatus::Signed);
+    }
+
+    #[test]
+    fn rate_limit_caps_persistent_audit_growth_and_low_reserve_blocks() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        // Send 25 blocked requests in the same 1-minute window.
+        ctx_at("agent.near", T);
+        let mut last_reason = None;
+        for i in 0..25u32 {
+            let v = unwrap_value(spend_req(&mut c, EVM_DEST, 0, 0, &format!("spam-{i}")));
+            assert_eq!(v.decision, Decision::Blocked);
+            last_reason = v.reason;
+        }
+        assert_eq!(last_reason.as_deref(), Some("rate limit exceeded"));
+        // Persistent audit entries MUST be bounded at MAX_BLOCKED_AUDITS_PER_WINDOW!
+        assert_eq!(
+            c.get_audit_log_len(),
+            u64::from(MAX_BLOCKED_AUDITS_PER_WINDOW)
+        );
+
+        // Low prepaid gas rejected.
+        ctx_with_gas_and_balance(
+            "agent.near",
+            T + RATE_WINDOW_NANOS,
+            Gas::from_tgas(300),
+            NearToken::from_near(10),
+        );
+        let low_gas = unwrap_value(spend_req(&mut c, EVM_DEST, 10, 0, "low-gas"));
+        assert_eq!(low_gas.reason.as_deref(), Some("insufficient prepaid gas"));
+
+        // Low liquid NEAR reserve rejected.
+        ctx_with_gas_and_balance(
+            "agent.near",
+            T + RATE_WINDOW_NANOS,
+            Gas::from_tgas(400),
+            NearToken::from_millinear(50),
+        );
+        let low_bal = unwrap_value(spend_req(&mut c, EVM_DEST, 10, 0, "low-bal"));
+        assert_eq!(
+            low_bal.reason.as_deref(),
+            Some("insufficient contract NEAR reserve")
+        );
+    }
+
+    #[test]
+    fn on_sign_binding_mismatch_and_unauthorized_caller_fail_closed() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
+
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 50, 0, "bind-0"));
+        let rec = c.get_request(0).unwrap();
+
+        // Unauthorized caller panics.
+        ctx_with_promise_result("attacker.near", T, PromiseResult::Failed);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.on_sign(
+                rec.agent_id.clone(),
+                rec.amount,
+                rec.reserved,
+                rec.day_index,
+                rec.audit_id,
+                rec.id,
+                rec.destination.clone(),
+                rec.payload_hash.clone().unwrap(),
+                rec.unsigned_tx.clone().unwrap(),
+            );
+        }))
+        .is_err());
+
+        // Mismatched destination fails closed and leaves Signing state intact.
+        ctx_with_promise_result("fence.near", T, PromiseResult::Failed);
+        let mismatch = c.on_sign(
+            rec.agent_id,
+            rec.amount,
+            rec.reserved,
+            rec.day_index,
+            rec.audit_id,
+            rec.id,
+            "evm:0x2222222222222222222222222222222222222222".to_string(),
+            rec.payload_hash.unwrap(),
+            rec.unsigned_tx.unwrap(),
+        );
+        assert_eq!(
+            mismatch.reason.as_deref(),
+            Some("callback binding mismatch")
+        );
+        assert_eq!(c.get_request(0).unwrap().status, RequestStatus::Signing);
+    }
+
+    #[test]
+    fn delayed_ambiguous_callback_across_day_boundary_preserves_both_invariants() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "day3"));
+
+        ctx_at("agent.near", T + NANOS_PER_DAY);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 200, 1, "day4"));
+        assert_eq!(
+            c.get_spent_today(agent.clone()),
+            U128(200 + DEFAULT_FEE_WEI)
+        );
+
+        let res = deliver_callback(&mut c, 0, T + NANOS_PER_DAY, PromiseResult::Failed);
+        assert_eq!(res.decision, Decision::Blocked);
+        // Day 4 window untouched, nonce 0 still locked!
+        assert_eq!(
+            c.get_spent_today(agent.clone()),
+            U128(200 + DEFAULT_FEE_WEI)
+        );
+        assert!(c.is_nonce_claimed(agent, 0));
+    }
+
+    #[test]
+    fn broadcast_observations_unverified_and_strictly_isolated() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 500, 0, "obs-1"));
+        let sig_bytes = near_sdk::serde_json::to_vec(&valid_sig()).unwrap();
+        deliver_callback(&mut c, 0, T, PromiseResult::Successful(sig_bytes));
+
+        ctx_at("attacker.near", T);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.report_broadcast(0, BroadcastStatus::Confirmed, Some(TX_HASH.to_string()));
+        }))
+        .is_err());
+
+        ctx_at("agent.near", T);
+        assert_eq!(
+            c.report_broadcast(0, BroadcastStatus::Confirmed, Some(TX_HASH.to_string())),
+            BroadcastStatus::Confirmed
+        );
+        let rec = c.get_request(0).unwrap();
+        assert!(!rec.observation_verified);
+        assert!(c.is_nonce_claimed(agent.clone(), 0));
+        assert_eq!(c.get_spent_today(agent), U128(500 + DEFAULT_FEE_WEI));
+
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.report_broadcast(0, BroadcastStatus::Unknown, None);
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn fee_cap_gas_limit_checksum_and_arithmetic_boundaries() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST_MIXED);
+
+        ctx_at("agent.near", T);
+        // Checksummed allowlist matches lowercase request.
+        assert_promise(&spend_req(&mut c, EVM_DEST_LOWER, 50, 0, "case-0"));
+        assert_eq!(c.get_request(0).unwrap().destination, EVM_DEST_LOWER);
+
+        // Invalid gas limit, zero fee, tip > max, excessive fee.
+        assert_eq!(
+            unwrap_value(c.request_spend(
+                EVM_DEST_LOWER.to_string(),
+                U128(10),
+                1,
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                U128(0),
+                20_999,
+                "bad-gas".to_string(),
+            ))
+            .reason
+            .as_deref(),
+            Some("invalid gas_limit")
+        );
+        assert_eq!(
+            unwrap_value(c.request_spend(
+                EVM_DEST_LOWER.to_string(),
+                U128(10),
+                1,
+                U128(0),
+                U128(0),
+                ETH_TRANSFER_GAS_LIMIT,
+                "zero-fee".to_string(),
+            ))
+            .reason
+            .as_deref(),
+            Some("invalid fee parameters")
+        );
+        assert_eq!(
+            unwrap_value(c.request_spend(
+                EVM_DEST_LOWER.to_string(),
+                U128(10),
+                1,
+                U128(1_000_000_000),
+                U128(2_000_000_000),
+                ETH_TRANSFER_GAS_LIMIT,
+                "tip-gt".to_string(),
+            ))
+            .reason
+            .as_deref(),
+            Some("invalid fee parameters")
+        );
+        assert_eq!(
+            unwrap_value(c.request_spend(
+                EVM_DEST_LOWER.to_string(),
+                U128(10),
+                1,
+                U128(u128::MAX),
+                U128(0),
+                ETH_TRANSFER_GAS_LIMIT,
+                "ovf-fee".to_string(),
+            ))
+            .reason
+            .as_deref(),
+            Some("fee exceeds max_fee_cap")
+        );
+
+        // Fee drain blocked under small cap.
+        ctx_at("owner.near", T + RATE_WINDOW_NANOS);
+        let small_cap = 100_000_000_000_000u128;
+        c.set_policy(agent.clone(), U128(small_cap), U128(small_cap));
+        ctx_at("agent.near", T + RATE_WINDOW_NANOS);
+        assert_eq!(
+            unwrap_value(c.request_spend(
+                EVM_DEST_LOWER.to_string(),
+                U128(1),
+                1,
+                U128(200_000_000_000),
+                U128(0),
+                ETH_TRANSFER_GAS_LIMIT,
+                "fee-drain".to_string(),
+            ))
+            .reason
+            .as_deref(),
+            Some("exceeds per_tx_limit")
+        );
+
+        // Overflow on amount + max_fee safely blocked (limit increase goes via timelock).
+        ctx_at("owner.near", T + 2 * RATE_WINDOW_NANOS);
+        increase_limits_via_timelock(&mut c, &agent, u128::MAX, u128::MAX);
+        ctx_at("agent.near", T + 2 * RATE_WINDOW_NANOS);
+        assert_eq!(
+            unwrap_value(spend_req(&mut c, EVM_DEST_LOWER, u128::MAX, 1, "ovf-amt"))
+                .reason
+                .as_deref(),
+            Some("exceeds per_tx_limit")
+        );
+    }
+
+    fn flush_storage(c: &mut Contract) {
+        c.policies.flush();
+        c.spend_windows.flush();
+        c.audit_log.flush();
+        c.requests.flush();
+        c.client_requests.flush();
+        c.nonce_claims.flush();
+        c.nonce_floors.flush();
+        c.next_nonces.flush();
+        c.rate_windows.flush();
+        c.agent_policy_versions.flush();
+        c.proposals.flush();
+    }
+
+    #[test]
+    fn measure_storage_usage_deltas() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 10 * ONE_ETH, EVM_DEST);
+        flush_storage(&mut c);
+
+        // 1. Unregistered caller.
+        ctx_at("unregistered.near", T);
+        let s0 = env::storage_usage();
+        let _ = unwrap_value(spend_req(&mut c, EVM_DEST, 10, 0, "m-unreg"));
+        flush_storage(&mut c);
+        let d_unreg = env::storage_usage().saturating_sub(s0);
+
+        // 2. Rejected (registered) request.
+        ctx_at("agent.near", T);
+        let s1 = env::storage_usage();
+        let _ = unwrap_value(spend_req(&mut c, EVM_DEST, 0, 0, "m-rej-0"));
+        flush_storage(&mut c);
+        let d_rejected = env::storage_usage().saturating_sub(s1);
+
+        // 3. Accepted (Signing) request.
+        let s2 = env::storage_usage();
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "m-acc-0"));
+        flush_storage(&mut c);
+        let d_accepted = env::storage_usage().saturating_sub(s2);
+
+        // 4. Signed callback (on_sign Ok) — capture exact bytes delta on storage.
+        let sig_bytes = near_sdk::serde_json::to_vec(&valid_sig()).unwrap();
+        let rec_before_len = near_sdk::borsh::to_vec(&c.get_request(0).unwrap())
+            .unwrap()
+            .len();
+        let _ = deliver_callback(&mut c, 0, T, PromiseResult::Successful(sig_bytes));
+        flush_storage(&mut c);
+        let rec_after_len = near_sdk::borsh::to_vec(&c.get_request(0).unwrap())
+            .unwrap()
+            .len();
+        let d_signed_cb = rec_after_len.saturating_sub(rec_before_len);
+
+        // 5. Ambiguous callback (accepted + on_sign Failed) — record + extra audit entry.
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 1, "m-amb-1"));
+        flush_storage(&mut c);
+        let rec_amb_before = near_sdk::borsh::to_vec(&c.get_request(1).unwrap())
+            .unwrap()
+            .len();
+        let audit_before_amb = c.get_audit_log_len();
+        let _ = deliver_callback(&mut c, 1, T, PromiseResult::Failed);
+        flush_storage(&mut c);
+        let rec_amb_after = near_sdk::borsh::to_vec(&c.get_request(1).unwrap())
+            .unwrap()
+            .len();
+        let audit_amb_entry_len = near_sdk::borsh::to_vec(&c.get_audit_log(audit_before_amb, 1)[0])
+            .unwrap()
+            .len();
+        let d_ambiguous_cb = rec_amb_after.saturating_sub(rec_amb_before) + audit_amb_entry_len;
+
+        // 6. Duplicate request (within blocked audit cap).
+        ctx_at("agent.near", T);
+        let s5 = env::storage_usage();
+        let _ = unwrap_value(spend_req(&mut c, EVM_DEST, 100, 0, "m-acc-0"));
+        flush_storage(&mut c);
+        let d_dup = env::storage_usage().saturating_sub(s5);
+
+        // 7. Rate-limited request (exhaust window first).
+        ctx_at("agent.near", T + RATE_WINDOW_NANOS);
+        for i in 0..MAX_REQUESTS_PER_WINDOW {
+            let _ = unwrap_value(spend_req(&mut c, EVM_DEST, 0, 2, &format!("rl-{i}")));
+        }
+        flush_storage(&mut c);
+        let s6 = env::storage_usage();
+        let _ = unwrap_value(spend_req(&mut c, EVM_DEST, 0, 2, "rl-over"));
+        flush_storage(&mut c);
+        let d_ratelimited = env::storage_usage().saturating_sub(s6);
+
+        println!(
+            "STORAGE_DELTAS bytes: unregistered={d_unreg} rejected={d_rejected} accepted={d_accepted} signed_cb={d_signed_cb} ambiguous_cb={d_ambiguous_cb} duplicate={d_dup} rate_limited={d_ratelimited}"
+        );
+        assert_eq!(d_unreg, 0);
+        assert_eq!(d_ratelimited, 0);
+        assert!(d_accepted > 0);
+    }
+
+    #[test]
+    fn large_audit_log_indexed_read_and_preview_determinism() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        for id in 0..500u64 {
+            c.audit_log.push(AuditEntry {
+                id,
+                timestamp: T,
+                agent_id: agent.clone(),
+                destination: EVM_DEST.to_string(),
+                amount: U128(0),
+                decision: Decision::Blocked,
+                reason: Some("seeded".to_string()),
+            });
+        }
+        c.audit_counter = 500;
+        assert_eq!(c.get_audit_log_len(), 500);
+        let tail = c.get_audit_log(498, 5);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[1].id, 499);
+
+        let a = c
+            .preview_payload(
+                EVM_DEST.to_string(),
+                U128(50),
+                0,
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                U128(0),
+                ETH_TRANSFER_GAS_LIMIT,
+            )
+            .unwrap();
+        let b = c
+            .preview_payload(
+                EVM_DEST.to_string(),
+                U128(50),
+                0,
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                U128(0),
+                ETH_TRANSFER_GAS_LIMIT,
+            )
+            .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64);
+    }
+
+    // ----------------------------------- restored baseline regression tests
 
     #[test]
     fn get_spent_today_is_zero_for_new_agent() {
@@ -640,291 +2988,124 @@ mod tests {
         assert_eq!(c.get_spent_today(account("newbie.near")), U128(0));
     }
 
-    /// Day-3 timestamp used as "today" by the `request_spend` tests, so the
-    /// day-rollover test can advance by exactly one day.
-    const T: u64 = NANOS_PER_DAY * 3;
-
-    /// Owner creates a fence, a policy for `agent`, and one allowlisted
-    /// destination. Must be called while the owner is the predecessor.
-    fn setup_agent(c: &mut Contract, agent: &AccountId, per_tx: u128, daily: u128, dest: &str) {
-        c.set_policy(agent.clone(), U128(per_tx), U128(daily));
-        c.add_destination(agent.clone(), dest.to_string());
-    }
-
-    #[test]
-    fn allowed_spend_increases_spent_and_audits() {
-        let mut c = fence();
-        let agent = account("agent.near");
-        let dest = EVM_DEST.to_string();
-        setup_agent(&mut c, &agent, 100, 1000, &dest);
-
-        ctx_at("agent.near", T);
-        let result = spend(&mut c, dest.clone(), 50);
-
-        assert_promise(&result);
-        assert_eq!(c.get_spent_today(agent.clone()), U128(50));
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].id, 0);
-        assert_eq!(log[0].agent_id, agent);
-        assert_eq!(log[0].destination, dest);
-        assert_eq!(log[0].amount, U128(50));
-        assert_eq!(log[0].decision, Decision::Allowed);
-        assert_eq!(log[0].reason, None);
-    }
-
     #[test]
     fn over_per_tx_limit_is_blocked() {
         let mut c = fence();
         let agent = account("agent.near");
-        let dest = EVM_DEST.to_string();
-        setup_agent(&mut c, &agent, 100, 1000, &dest);
-
+        let per_tx = DEFAULT_FEE_WEI + 100;
+        setup_agent(&mut c, &agent, per_tx, 10 * per_tx, EVM_DEST);
         ctx_at("agent.near", T);
-        let value = unwrap_value(spend(&mut c, dest.clone(), 101));
-
+        let value = unwrap_value(spend_req(&mut c, EVM_DEST, 101, 0, "over-tx"));
         assert_eq!(value.decision, Decision::Blocked);
         assert_eq!(value.reason.as_deref(), Some("exceeds per_tx_limit"));
-        assert_eq!(c.get_spent_today(agent.clone()), U128(0));
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].decision, Decision::Blocked);
-        assert_eq!(log[0].reason.as_deref(), Some("exceeds per_tx_limit"));
+        assert_eq!(c.get_spent_today(agent), U128(0));
     }
 
     #[test]
     fn non_allowlisted_destination_is_blocked() {
         let mut c = fence();
         let agent = account("agent.near");
-        setup_agent(&mut c, &agent, 100, 1000, "dest.near");
-
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
         ctx_at("agent.near", T);
-        let value = unwrap_value(spend(&mut c, "stranger.near".to_string(), 10));
-
+        let value = unwrap_value(spend_req(
+            &mut c,
+            "evm:0x2222222222222222222222222222222222222222",
+            10,
+            0,
+            "not-allowed",
+        ));
         assert_eq!(value.decision, Decision::Blocked);
-        assert_eq!(c.get_spent_today(agent.clone()), U128(0));
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].reason.as_deref(), Some("destination not allowlisted"));
+        assert_eq!(value.reason.as_deref(), Some("destination not allowlisted"));
+        assert_eq!(c.get_spent_today(agent), U128(0));
     }
 
     #[test]
     fn paused_agent_is_blocked() {
         let mut c = fence();
         let agent = account("agent.near");
-        let dest = EVM_DEST.to_string();
-        setup_agent(&mut c, &agent, 100, 1000, &dest);
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
         c.set_paused(agent.clone(), true);
-
         ctx_at("agent.near", T);
-        let value = unwrap_value(spend(&mut c, dest.clone(), 10));
-
+        let value = unwrap_value(spend_req(&mut c, EVM_DEST, 10, 0, "paused-1"));
         assert_eq!(value.decision, Decision::Blocked);
-        assert_eq!(c.get_spent_today(agent.clone()), U128(0));
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].reason.as_deref(), Some("agent is paused"));
+        assert_eq!(value.reason.as_deref(), Some("agent is paused"));
+        assert_eq!(c.get_spent_today(agent), U128(0));
     }
 
     #[test]
-    fn agent_with_no_policy_is_blocked_without_panicking() {
+    fn set_policy_preserves_paused_on_update() {
         let mut c = fence();
-        ctx_at("agent.near", T);
-        // No policy was ever set: must return Blocked, not panic.
-        let value = unwrap_value(spend(&mut c, "dest.near".to_string(), 10));
-
-        assert_eq!(value.decision, Decision::Blocked);
-        assert_eq!(c.get_spent_today(account("agent.near")), U128(0));
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].reason.as_deref(), Some("no policy for agent"));
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
+        c.set_paused(agent.clone(), true);
+        // Immediate reduction preserves paused.
+        c.set_policy(agent.clone(), U128(ONE_ETH / 2), U128(ONE_ETH));
+        assert!(c.get_policy(agent.clone()).unwrap().paused);
+        // Timelocked increase also preserves paused.
+        increase_limits_via_timelock(&mut c, &agent, 2 * ONE_ETH, 4 * ONE_ETH);
+        assert!(c.get_policy(agent).unwrap().paused);
     }
 
     #[test]
     fn two_spends_together_exceeding_daily_cap_second_is_blocked() {
         let mut c = fence();
         let agent = account("agent.near");
-        let dest = EVM_DEST.to_string();
-        setup_agent(&mut c, &agent, 100, 150, &dest);
-
+        let per_tx = DEFAULT_FEE_WEI + 100;
+        let daily = 2 * DEFAULT_FEE_WEI + 150;
+        setup_agent(&mut c, &agent, per_tx, daily, EVM_DEST);
         ctx_at("agent.near", T);
-        assert_promise(&spend(&mut c, dest.clone(), 100));
-        assert_eq!(
-            unwrap_value(spend(&mut c, dest.clone(), 100)).decision,
-            Decision::Blocked
-        );
-        assert_eq!(c.get_spent_today(agent.clone()), U128(100));
-
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[1].id, 1);
-        assert_eq!(log[1].reason.as_deref(), Some("exceeds daily_cap"));
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "cap-1"));
+        ctx_at("agent.near", T);
+        let second = unwrap_value(spend_req(&mut c, EVM_DEST, 100, 1, "cap-2"));
+        assert_eq!(second.decision, Decision::Blocked);
+        assert_eq!(second.reason.as_deref(), Some("exceeds daily_cap"));
+        assert_eq!(c.get_spent_today(agent), U128(DEFAULT_FEE_WEI + 100));
     }
 
     #[test]
     fn zero_amount_is_blocked() {
         let mut c = fence();
         let agent = account("agent.near");
-        let dest = EVM_DEST.to_string();
-        setup_agent(&mut c, &agent, 100, 1000, &dest);
-
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
         ctx_at("agent.near", T);
-        let value = unwrap_value(spend(&mut c, dest.clone(), 0));
-
+        let value = unwrap_value(spend_req(&mut c, EVM_DEST, 0, 0, "zero-1"));
         assert_eq!(value.decision, Decision::Blocked);
-        assert_eq!(c.get_spent_today(agent.clone()), U128(0));
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].reason.as_deref(), Some("amount must be greater than zero"));
+        assert_eq!(
+            value.reason.as_deref(),
+            Some("amount must be greater than zero")
+        );
+        assert_eq!(c.get_spent_today(agent), U128(0));
     }
 
     #[test]
     fn daily_window_resets_after_one_day() {
         let mut c = fence();
         let agent = account("agent.near");
-        let dest = EVM_DEST.to_string();
-        setup_agent(&mut c, &agent, 100, 100, &dest);
-
+        let cap = DEFAULT_FEE_WEI + 100;
+        setup_agent(&mut c, &agent, cap, cap, EVM_DEST);
         ctx_at("agent.near", T);
-        assert_promise(&spend(&mut c, dest.clone(), 100));
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "day-1"));
+        ctx_at("agent.near", T);
         assert_eq!(
-            unwrap_value(spend(&mut c, dest.clone(), 1)).decision,
+            unwrap_value(spend_req(&mut c, EVM_DEST, 1, 1, "day-1-over")).decision,
             Decision::Blocked
         );
-        assert_eq!(c.get_spent_today(agent.clone()), U128(100));
-
-        // One day later the window has reset.
         ctx_at("agent.near", T + NANOS_PER_DAY);
         assert_eq!(c.get_spent_today(agent.clone()), U128(0));
-        assert_promise(&spend(&mut c, dest.clone(), 100));
-        assert_eq!(c.get_spent_today(agent.clone()), U128(100));
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 1, "day-2"));
+        assert_eq!(c.get_spent_today(agent), U128(cap));
     }
 
     #[test]
     fn agent_a_cannot_use_agent_bs_policy() {
         let mut c = fence();
         let agent_b = account("agent-b.near");
-        let dest = EVM_DEST.to_string();
-        setup_agent(&mut c, &agent_b, 10_000, 100_000, &dest);
-
-        // Agent A (no policy) asks B's allowlisted destination.
+        setup_agent(&mut c, &agent_b, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
         ctx_at("agent-a.near", T);
-        let value = unwrap_value(spend(&mut c, dest.clone(), 10));
-
+        let value = unwrap_value(spend_req(&mut c, EVM_DEST, 10, 0, "cross-1"));
         assert_eq!(value.decision, Decision::Blocked);
-        assert_eq!(c.get_spent_today(account("agent-a.near")), U128(0));
-        assert_eq!(c.get_spent_today(agent_b.clone()), U128(0));
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].agent_id, account("agent-a.near"));
-        assert_eq!(log[0].reason.as_deref(), Some("no policy for agent"));
-    }
-
-    #[test]
-    fn on_sign_err_refunds_and_audits_blocked() {
-        let mut c = fence();
-        let agent = account("agent.near");
-        let dest = EVM_DEST.to_string();
-        setup_agent(&mut c, &agent, 100, 1000, &dest);
-
-        ctx_at("agent.near", T);
-        assert_promise(&spend(&mut c, dest.clone(), 50));
-        assert_eq!(c.get_spent_today(agent.clone()), U128(50));
-
-        // The callback runs with the contract itself as predecessor.
-        ctx_at("fence.near", T);
-        let result = c.on_sign(
-            agent.clone(),
-            U128(50),
-            T / NANOS_PER_DAY,
-            0,
-            "hash".to_string(),
-            "tx".to_string(),
-            Err(PromiseError::Failed),
-        );
-
-        assert_eq!(result.decision, Decision::Blocked);
-        assert_eq!(
-            result.reason.as_deref(),
-            Some("sign failed, spend refunded")
-        );
-        assert_eq!(result.signature, None);
-        assert_eq!(c.get_spent_today(agent.clone()), U128(0));
-
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[1].id, 1);
-        assert_eq!(log[1].decision, Decision::Blocked);
-        assert_eq!(
-            log[1].reason.as_deref(),
-            Some("sign failed, spend refunded")
-        );
-        assert_eq!(log[1].destination, dest);
-    }
-
-    #[test]
-    fn on_sign_ok_returns_signature_spent_unchanged() {
-        let mut c = fence();
-        let agent = account("agent.near");
-        let dest = EVM_DEST.to_string();
-        setup_agent(&mut c, &agent, 100, 1000, &dest);
-
-        ctx_at("agent.near", T);
-        assert_promise(&spend(&mut c, dest.clone(), 50));
-
-        ctx_at("fence.near", T);
-        let signature = SignResult {
-            big_r: audit::AffinePoint {
-                affine_point: "02cfa6".to_string(),
-            },
-            s: audit::Scalar {
-                scalar: "56f85e".to_string(),
-            },
-            recovery_id: 1,
-        };
-        let result = c.on_sign(
-            agent.clone(),
-            U128(50),
-            T / NANOS_PER_DAY,
-            0,
-            "hash".to_string(),
-            "tx".to_string(),
-            Ok(signature.clone()),
-        );
-
-        assert_eq!(result.decision, Decision::Allowed);
-        assert_eq!(result.reason, None);
-        assert_eq!(result.signature, Some(signature));
-        assert_eq!(c.get_spent_today(agent.clone()), U128(50));
-        assert_eq!(c.get_audit_log(0, 10).len(), 1);
-    }
-
-    #[test]
-    fn preview_payload_is_deterministic() {
-        let c = fence();
-        let args = (
-            EVM_DEST.to_string(),
-            U128(50),
-            7u64,
-            U128(1_000_000_000),
-            U128(1_000_000_000),
-            21_000u64,
-        );
-        let a = c
-            .preview_payload(
-                args.0.clone(),
-                args.1,
-                args.2,
-                args.3,
-                args.4,
-                args.5,
-            )
-            .unwrap();
-        let b = c
-            .preview_payload(args.0, args.1, args.2, args.3, args.4, args.5)
-            .unwrap();
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 64, "keccak256 hex should be 64 chars");
+        assert_eq!(value.reason.as_deref(), Some("no policy for agent"));
+        assert_eq!(c.get_spent_today(agent_b), U128(0));
     }
 
     #[test]
@@ -935,95 +3116,1089 @@ mod tests {
                 EVM_DEST.to_string(),
                 U128(50),
                 7,
-                U128(1_000_000_000),
-                U128(1_000_000_000),
-                21_000,
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                ETH_TRANSFER_GAS_LIMIT,
             )
             .unwrap();
-
-        let dest_changed = c
-            .preview_payload(
+        assert_ne!(
+            base,
+            c.preview_payload(
                 "evm:0x2222222222222222222222222222222222222222".to_string(),
                 U128(50),
                 7,
-                U128(1_000_000_000),
-                U128(1_000_000_000),
-                21_000,
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                ETH_TRANSFER_GAS_LIMIT,
             )
-            .unwrap();
-        assert_ne!(base, dest_changed);
-
-        let amount_changed = c
-            .preview_payload(
+            .unwrap()
+        );
+        assert_ne!(
+            base,
+            c.preview_payload(
                 EVM_DEST.to_string(),
                 U128(51),
                 7,
-                U128(1_000_000_000),
-                U128(1_000_000_000),
-                21_000,
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                ETH_TRANSFER_GAS_LIMIT,
             )
-            .unwrap();
-        assert_ne!(base, amount_changed);
-
-        let nonce_changed = c
-            .preview_payload(
+            .unwrap()
+        );
+        assert_ne!(
+            base,
+            c.preview_payload(
                 EVM_DEST.to_string(),
                 U128(50),
                 8,
-                U128(1_000_000_000),
-                U128(1_000_000_000),
-                21_000,
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                U128(DEFAULT_MAX_FEE_PER_GAS),
+                ETH_TRANSFER_GAS_LIMIT,
             )
-            .unwrap();
-        assert_ne!(base, nonce_changed);
-    }
-
-    #[test]
-    fn malformed_destination_is_blocked_and_spends_nothing() {
-        let mut c = fence();
-        let agent = account("agent.near");
-        let malformed = "evm:0xZZZ".to_string();
-        setup_agent(&mut c, &agent, 100, 1000, &malformed);
-
-        ctx_at("agent.near", T);
-        let value = unwrap_value(spend(&mut c, malformed, 50));
-
-        assert_eq!(value.decision, Decision::Blocked);
-        assert_eq!(
-            value.reason.as_deref(),
-            Some("invalid destination format")
-        );
-        assert_eq!(c.get_spent_today(agent.clone()), U128(0));
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 1);
-        assert_eq!(
-            log[0].reason.as_deref(),
-            Some("invalid destination format")
+            .unwrap()
         );
     }
 
     #[test]
-    fn excessive_fee_is_blocked_and_spends_nothing() {
+    fn malformed_destination_rejected_in_add_destination_and_blocked_in_spend() {
         let mut c = fence();
         let agent = account("agent.near");
-        setup_agent(&mut c, &agent, 100, 1000, EVM_DEST);
-
+        register_agent_via_timelock(&mut c, &agent, ONE_ETH, 2 * ONE_ETH);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_add_destination(agent.clone(), "evm:0xZZZ".to_string());
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.add_destination(agent.clone(), "evm:0xZZZ".to_string());
+        }))
+        .is_err());
         ctx_at("agent.near", T);
-        // 10_000 gwei * 21_000 gas = 2.1e17 wei > 5e15 cap.
-        let value = unwrap_value(c.request_spend(
-            EVM_DEST.to_string(),
-            U128(50),
-            0,
-            U128(10_000_000_000_000),
-            U128(0),
-            21_000,
-        ));
-
+        let value = unwrap_value(spend_req(&mut c, "evm:0xZZZ", 50, 0, "bad-dest"));
         assert_eq!(value.decision, Decision::Blocked);
-        assert_eq!(value.reason.as_deref(), Some("fee exceeds max_fee_cap"));
-        assert_eq!(c.get_spent_today(agent.clone()), U128(0));
-        let log = c.get_audit_log(0, 10);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].reason.as_deref(), Some("fee exceeds max_fee_cap"));
+        assert_eq!(value.reason.as_deref(), Some("destination not allowlisted"));
+        assert_eq!(c.get_spent_today(agent), U128(0));
+    }
+
+    #[test]
+    fn pending_sign_count_never_double_decremented_across_ambiguous_callbacks() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        // Request 0 stays Signing; Request 1 marked ambiguous by owner (still encumbered!).
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "p-0"));
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 1, "p-1"));
+        assert_eq!(c.get_pending_sign_count(), 2);
+
+        ctx_at("owner.near", T + SIGNING_TIMEOUT_NANOS);
+        assert_eq!(c.mark_signing_ambiguous(1), RequestStatus::SigningAmbiguous);
+        // MUST remain 2 because neither callback has executed yet.
+        assert_eq!(c.get_pending_sign_count(), 2);
+
+        // First Failed callback on request 1 settles deposit once (2 -> 1).
+        let _ = deliver_callback(&mut c, 1, T + SIGNING_TIMEOUT_NANOS, PromiseResult::Failed);
+        assert_eq!(c.get_pending_sign_count(), 1);
+        assert!(!c.get_request(1).unwrap().mpc_deposit_encumbered);
+
+        // Duplicate Failed callback on request 1 MUST NOT decrement request 0's count!
+        let _ = deliver_callback(&mut c, 1, T + SIGNING_TIMEOUT_NANOS, PromiseResult::Failed);
+        assert_eq!(c.get_pending_sign_count(), 1);
+    }
+
+    #[test]
+    fn rejected_requests_cannot_exhaust_protected_reserve() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
+        flush_storage(&mut c);
+
+        // Set balance below protected MIN_CONTRACT_RESERVE_YOCTO (0.1 NEAR).
+        ctx_with_gas_and_balance(
+            "agent.near",
+            T,
+            Gas::from_tgas(400),
+            NearToken::from_millinear(80),
+        );
+        for i in 0..5u32 {
+            let v = unwrap_value(spend_req(&mut c, EVM_DEST, 0, 0, &format!("low-{i}")));
+            assert_eq!(v.decision, Decision::Blocked);
+        }
+        // Persistent audit log MUST NOT grow when reserve would be breached.
+        assert_eq!(c.get_audit_log_len(), 0);
+    }
+
+    // ----------------------------------------- Phase 2 governance tests
+
+    #[test]
+    fn guardian_can_pause_globally_and_per_agent_only() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        let guardian = account("guardian.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        // Unauthorized caller cannot set guardian or trigger emergency pause.
+        ctx("attacker.near");
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_guardian(Some(guardian.clone()));
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.emergency_pause_global();
+        }))
+        .is_err());
+
+        // Owner configures guardian and queues a proposal to verify guardian cancel.
+        ctx("owner.near");
+        c.set_guardian(Some(guardian.clone()));
+        assert_eq!(c.get_governance_status().guardian, Some(guardian.clone()));
+        let prop = c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+
+        // Guardian has EXACTLY four governance mutation permissions:
+        // 1. global pause, 2. per-agent pause, 3. cancel pending proposal, 4. revoke agent.
+        ctx("guardian.near");
+        c.emergency_pause_global();
+        assert!(c.get_governance_status().global_paused);
+        c.set_paused(agent.clone(), true);
+        assert!(c.get_policy(agent.clone()).unwrap().paused);
+        c.cancel_proposal(prop.id);
+        assert!(c.get_proposal(prop.id).is_none());
+        c.revoke_agent(agent.clone());
+        assert!(c.is_agent_revoked(agent.clone()));
+
+        // Guardian MUST NOT resume, reactivate, register, modify policy, manage allowlist,
+        // transfer ownership, change guardian/timelock/nonce, create/execute proposals, or mark ambiguous.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_global_paused(false);
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_paused(agent.clone(), false);
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_reactivate_agent(agent.clone());
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_register_agent(account("new.near"), U128(10), U128(100));
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_policy(agent.clone(), U128(ONE_ETH / 2), U128(ONE_ETH));
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.remove_destination(agent.clone(), EVM_DEST.to_string());
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_owner(account("evil.near"));
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_guardian(None);
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_timelock_delay(MIN_TIMELOCK_DELAY_NANOS);
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_nonce_floor(agent.clone(), 1);
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.mark_signing_ambiguous(0);
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(prop.id);
+        }))
+        .is_err());
+
+        // Only owner can resume global and agent pause.
+        ctx("owner.near");
+        c.set_global_paused(false);
+        c.set_paused(agent.clone(), false);
+        assert!(!c.get_governance_status().global_paused);
+        assert!(!c.get_policy(agent).unwrap().paused);
+    }
+
+    #[test]
+    fn global_pause_blocks_new_spends_while_pending_callbacks_settle() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        let guardian = account("guardian.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        c.set_guardian(Some(guardian));
+
+        // Agent submits request 0 while unpaused.
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "pre-pause-0"));
+        assert_eq!(c.get_pending_sign_count(), 1);
+
+        // Guardian activates global emergency pause.
+        ctx_at("guardian.near", T + 1);
+        c.emergency_pause_global();
+
+        // New spends are immediately blocked with zero nonce/budget mutation.
+        ctx_at("agent.near", T + 2);
+        let blocked = unwrap_value(spend_req(&mut c, EVM_DEST, 100, 1, "during-pause-1"));
+        assert_eq!(blocked.decision, Decision::Blocked);
+        assert_eq!(
+            blocked.reason.as_deref(),
+            Some("contract is globally paused")
+        );
+        assert_eq!(c.get_next_nonce(agent.clone()), 1);
+        assert_eq!(c.get_spent_today(agent), U128(100 + DEFAULT_FEE_WEI));
+
+        // Pending callback for request 0 MUST still settle cleanly during pause!
+        let sig_bytes = near_sdk::serde_json::to_vec(&valid_sig()).unwrap();
+        let settled = deliver_callback(&mut c, 0, T + 3, PromiseResult::Successful(sig_bytes));
+        assert_eq!(settled.decision, Decision::Allowed);
+        assert_eq!(settled.signature, Some(valid_sig()));
+        assert_eq!(c.get_request(0).unwrap().status, RequestStatus::Signed);
+        assert_eq!(c.get_pending_sign_count(), 0);
+    }
+
+    #[test]
+    fn agent_revocation_blocks_spend_preserves_history_and_reactivation_requires_timelock() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        // Request 0 is in-flight when agent is revoked.
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "rev-0"));
+        assert_eq!(c.get_next_nonce(agent.clone()), 1);
+        let audit_before = c.get_audit_log_len();
+
+        // Non-owner cannot revoke.
+        ctx_at("attacker.near", T + 1);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.revoke_agent(agent.clone());
+        }))
+        .is_err());
+
+        // Owner revokes immediately.
+        ctx_at("owner.near", T + 2);
+        c.revoke_agent(agent.clone());
+        assert!(c.is_agent_revoked(agent.clone()));
+        assert_eq!(c.get_governance_status().revoked_agents_count, 1);
+
+        // Revoked agent cannot authorize new spends.
+        ctx_at("agent.near", T + 3);
+        let blocked = unwrap_value(spend_req(&mut c, EVM_DEST, 100, 1, "rev-1"));
+        assert_eq!(blocked.decision, Decision::Blocked);
+        assert_eq!(blocked.reason.as_deref(), Some("agent is revoked"));
+
+        // History, nonce claims, request records, and spend reservation are ALL preserved.
+        assert!(c.is_nonce_claimed(agent.clone(), 0));
+        assert_eq!(c.get_next_nonce(agent.clone()), 1);
+        assert!(c
+            .get_request_by_client_id(agent.clone(), "rev-0".to_string())
+            .is_some());
+        assert!(c.get_audit_log_len() >= audit_before);
+        assert_eq!(
+            c.get_spent_today(agent.clone()),
+            U128(100 + DEFAULT_FEE_WEI)
+        );
+
+        // Pending callback for request 0 still settles safely while revoked.
+        let sig_bytes = near_sdk::serde_json::to_vec(&valid_sig()).unwrap();
+        let settled = deliver_callback(&mut c, 0, T + 4, PromiseResult::Successful(sig_bytes));
+        assert_eq!(settled.decision, Decision::Allowed);
+        assert_eq!(c.get_request(0).unwrap().status, RequestStatus::Signed);
+
+        // Reactivation requires timelocked proposal.
+        ctx_at("owner.near", T + 5);
+        let prop = c.propose_reactivate_agent(agent.clone());
+        ctx_at("owner.near", prop.execute_after - 1);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(prop.id);
+        }))
+        .is_err());
+
+        ctx_at("owner.near", prop.execute_after);
+        c.execute_proposal(prop.id);
+        assert!(!c.is_agent_revoked(agent.clone()));
+        assert_eq!(c.get_governance_status().revoked_agents_count, 0);
+
+        // Reactivation MUST NOT enable replay of old client_request_id or nonce!
+        ctx_at("agent.near", prop.execute_after + 1);
+        let replay_id = unwrap_value(spend_req(&mut c, EVM_DEST, 100, 0, "rev-0"));
+        assert_eq!(
+            replay_id.reason.as_deref(),
+            Some("duplicate client_request_id")
+        );
+        let replay_nonce = unwrap_value(spend_req(&mut c, EVM_DEST, 100, 0, "rev-replay-n0"));
+        assert_eq!(
+            replay_nonce.reason.as_deref(),
+            Some("nonce already used or below floor")
+        );
+        // Sequential nonce 1 works cleanly after reactivation.
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 1, "rev-post-1"));
+    }
+
+    #[test]
+    fn timelock_lifecycle_early_cancel_double_exec_and_direct_bypass_blocked() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
+
+        // Direct bypasses MUST panic.
+        ctx_at("owner.near", T);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_policy(agent.clone(), U128(2 * ONE_ETH), U128(2 * ONE_ETH));
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_policy(agent.clone(), U128(ONE_ETH), U128(3 * ONE_ETH));
+        }))
+        .is_err());
+
+        // Propose destination addition.
+        let p_add = c.propose_add_destination(agent.clone(), EVM_DEST_MIXED.to_string());
+        assert_eq!(p_add.status, ProposalStatus::Pending);
+        assert_eq!(p_add.execute_after, T + DEFAULT_TIMELOCK_DELAY_NANOS);
+        assert_eq!(c.get_governance_status().pending_proposal_count, 1);
+
+        // Early execution rejected.
+        ctx_at("owner.near", p_add.execute_after - 1);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p_add.id);
+        }))
+        .is_err());
+
+        // Execution at expiry succeeds.
+        ctx_at("owner.near", p_add.execute_after);
+        let executed = c.execute_proposal(p_add.id);
+        assert_eq!(executed.status, ProposalStatus::Executed);
+        assert!(c.is_destination_allowed(agent.clone(), EVM_DEST_LOWER.to_string()));
+        assert_eq!(c.get_governance_status().pending_proposal_count, 0);
+
+        // Double execution rejected.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p_add.id);
+        }))
+        .is_err());
+
+        // Cancelled proposal cannot execute.
+        let p_inc = c.propose_limit_increase(agent.clone(), U128(3 * ONE_ETH), U128(6 * ONE_ETH));
+        assert_eq!(c.get_pending_proposals(0, 10).len(), 1);
+        let cancelled = c.cancel_proposal(p_inc.id);
+        assert_eq!(cancelled.status, ProposalStatus::Cancelled);
+        ctx_at("owner.near", p_inc.execute_after);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p_inc.id);
+        }))
+        .is_err());
+        assert_eq!(c.get_policy(agent).unwrap().daily_cap, U128(2 * ONE_ETH));
+    }
+
+    #[test]
+    fn stale_proposals_cannot_override_restrictive_policy_changes() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 4 * ONE_ETH, EVM_DEST);
+
+        // Scenario A: queued limit increase invalidated by subsequent limit reduction.
+        ctx_at("owner.near", T);
+        let p_inc = c.propose_limit_increase(agent.clone(), U128(2 * ONE_ETH), U128(8 * ONE_ETH));
+        c.set_policy(agent.clone(), U128(ONE_ETH / 2), U128(2 * ONE_ETH));
+        ctx_at("owner.near", p_inc.execute_after);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p_inc.id);
+        }))
+        .is_err());
+        assert_eq!(
+            c.get_policy(agent.clone()).unwrap().per_tx_limit,
+            U128(ONE_ETH / 2)
+        );
+
+        // Scenario B: queued destination addition invalidated by destination removal.
+        let p_add = c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        c.remove_destination(agent.clone(), EVM_DEST.to_string());
+        ctx_at("owner.near", p_add.execute_after);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p_add.id);
+        }))
+        .is_err());
+        assert!(!c.is_destination_allowed(agent.clone(), EVM_DEST_LOWER.to_string()));
+
+        // Scenario C: queued expansion invalidated by agent revocation.
+        let p_inc2 = c.propose_limit_increase(agent.clone(), U128(ONE_ETH), U128(4 * ONE_ETH));
+        c.revoke_agent(agent.clone());
+        ctx_at("owner.near", p_inc2.execute_after);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p_inc2.id);
+        }))
+        .is_err());
+        assert!(c.is_agent_revoked(agent));
+    }
+
+    #[test]
+    fn two_step_ownership_transfer_and_proposal_invalidation() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        let new_owner = account("new-owner.near");
+        let guardian = account("guardian.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        c.set_guardian(Some(guardian.clone()));
+
+        // Old owner queues a proposal before handover.
+        ctx_at("owner.near", T);
+        let old_prop = c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+
+        // Self-transfer rejected.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_owner(account("owner.near"));
+        }))
+        .is_err());
+
+        // Propose and cancel works.
+        c.propose_owner(new_owner.clone());
+        assert_eq!(
+            c.get_governance_status().pending_owner,
+            Some(new_owner.clone())
+        );
+        c.cancel_ownership_transfer();
+        assert_eq!(c.get_governance_status().pending_owner, None);
+
+        // Re-propose; unauthorized account cannot accept; current owner retains authority.
+        c.propose_owner(new_owner.clone());
+        ctx_at("attacker.near", T + 1);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.accept_ownership();
+        }))
+        .is_err());
+        ctx_at("owner.near", T + 2);
+        c.set_paused(agent.clone(), true);
+        assert!(c.get_policy(agent.clone()).unwrap().paused);
+
+        // Proposed owner accepts; previous owner loses admin authority; guardian preserved.
+        ctx_at("new-owner.near", T + 3);
+        c.accept_ownership();
+        let status = c.get_governance_status();
+        assert_eq!(status.owner, new_owner);
+        assert_eq!(status.pending_owner, None);
+        assert_eq!(status.guardian, Some(guardian));
+        assert_eq!(status.ownership_epoch, 1);
+        assert_eq!(status.pending_proposal_count, 0);
+
+        ctx_at("owner.near", T + 4);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_paused(agent.clone(), false);
+        }))
+        .is_err());
+
+        // Pending proposal queued by outgoing owner MUST fail execution even after timelock!
+        ctx_at("new-owner.near", old_prop.execute_after);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(old_prop.id);
+        }))
+        .is_err());
+        assert!(!c.is_destination_allowed(agent.clone(), EVM_DEST_LOWER.to_string()));
+        assert!(c.get_pending_proposals(0, 10).is_empty());
+
+        // New owner can cancel old-epoch proposal cleanly; actual retained count drops to 0.
+        c.cancel_proposal(old_prop.id);
+        assert_eq!(c.get_governance_status().retained_proposal_count, 0);
+        assert_eq!(c.get_governance_status().pending_proposal_count, 0);
+
+        // New owner has full control.
+        c.set_paused(agent.clone(), false);
+        assert!(!c.get_policy(agent).unwrap().paused);
+    }
+
+    #[test]
+    fn timelock_delay_bounds_and_governance_storage_reserve_limits() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        // Out-of-bounds delays rejected by propose_timelock_delay (min 10 min, max 7 days).
+        // Note: legacy direct set_timelock_delay setter is completely removed from the contract ABI.
+        assert_eq!(MIN_TIMELOCK_DELAY_NANOS, 600_000_000_000);
+        assert_eq!(DEFAULT_TIMELOCK_DELAY_NANOS, 3_600_000_000_000);
+        assert_eq!(MAX_TIMELOCK_DELAY_NANOS, 7 * NANOS_PER_DAY);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_timelock_delay(MIN_TIMELOCK_DELAY_NANOS - 1);
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_timelock_delay(MAX_TIMELOCK_DELAY_NANOS + 1);
+        }))
+        .is_err());
+
+        // Low liquid NEAR reserve rejects new governance proposal creation.
+        flush_storage(&mut c);
+        ctx_with_gas_and_balance(
+            "owner.near",
+            T,
+            Gas::from_tgas(400),
+            NearToken::from_millinear(80),
+        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        }))
+        .is_err());
+
+        // Agent-scoped cap is 28 (4 slots reserved for global governance out of 32).
+        ctx_at("owner.near", T);
+        let agents: Vec<AccountId> = (0..4)
+            .map(|i| account(&format!("cap-agent-{i}.near")))
+            .collect();
+        for a in &agents {
+            register_agent_via_timelock(&mut c, a, ONE_ETH, 5 * ONE_ETH);
+        }
+        ctx_at("owner.near", T + 2 * DEFAULT_TIMELOCK_DELAY_NANOS);
+        let mut created_agent_props = 0u64;
+        'outer: for a in &agents {
+            for i in 0..MAX_PENDING_PROPOSALS_PER_AGENT {
+                if created_agent_props >= MAX_AGENT_RETAINED_PROPOSALS {
+                    break 'outer;
+                }
+                c.propose_limit_increase(
+                    a.clone(),
+                    U128(ONE_ETH + u128::from(i) + 1),
+                    U128(5 * ONE_ETH + u128::from(i) + 1),
+                );
+                created_agent_props += 1;
+            }
+        }
+        assert_eq!(
+            c.get_governance_status().agent_retained_proposal_count,
+            MAX_AGENT_RETAINED_PROPOSALS
+        );
+        // 29th agent-scoped proposal MUST be rejected even though 4 reserved slots remain.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        }))
+        .is_err());
+        // Global governance proposals CAN occupy all 4 reserved slots (29..=32).
+        for k in 0..(MAX_RETAINED_PROPOSALS - MAX_AGENT_RETAINED_PROPOSALS) {
+            c.propose_timelock_delay(MIN_TIMELOCK_DELAY_NANOS + k);
+        }
+        assert_eq!(
+            c.get_governance_status().retained_proposal_count,
+            MAX_RETAINED_PROPOSALS
+        );
+        // 33rd total proposal is rejected.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_timelock_delay(2 * MIN_TIMELOCK_DELAY_NANOS);
+        }))
+        .is_err());
+    }
+
+    // ----------------------------------------- Phase 2.1 compliance tests
+
+    #[test]
+    fn direct_set_policy_cannot_register_new_agent_and_register_requires_timelock() {
+        let mut c = fence();
+        let agent = account("brand-new.near");
+        // No implicit bootstrap bypass.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_policy(agent.clone(), U128(ONE_ETH), U128(2 * ONE_ETH));
+        }))
+        .is_err());
+        assert!(c.get_policy(agent.clone()).is_none());
+
+        ctx_at("owner.near", T);
+        let prop = c.propose_register_agent(agent.clone(), U128(ONE_ETH), U128(2 * ONE_ETH));
+        assert!(c.get_policy(agent.clone()).is_none());
+
+        // Early execution rejected.
+        ctx_at("owner.near", prop.execute_after - 1);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(prop.id);
+        }))
+        .is_err());
+
+        // Matured execution registers agent, removes proposal record, and bumps policy version.
+        ctx_at("owner.near", prop.execute_after);
+        let executed = c.execute_proposal(prop.id);
+        assert_eq!(executed.status, ProposalStatus::Executed);
+        assert!(c.get_proposal(prop.id).is_none());
+        assert_eq!(
+            c.get_policy(agent.clone()).unwrap().per_tx_limit,
+            U128(ONE_ETH)
+        );
+        assert_eq!(c.get_agent_policy_version(agent.clone()), 1);
+
+        // Duplicate registration rejected.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_register_agent(agent, U128(ONE_ETH), U128(2 * ONE_ETH));
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn timelock_delay_reduction_uses_current_delay_and_preserves_existing_timestamps() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        ctx_at("owner.near", T);
+        let existing_prop = c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        let delay_prop = c.propose_timelock_delay(MIN_TIMELOCK_DELAY_NANOS);
+        // Must use CURRENT effective delay (1h), NOT proposed 10m.
+        assert_eq!(delay_prop.execute_after, T + DEFAULT_TIMELOCK_DELAY_NANOS);
+        assert_eq!(
+            existing_prop.execute_after,
+            T + DEFAULT_TIMELOCK_DELAY_NANOS
+        );
+
+        ctx_at("owner.near", delay_prop.execute_after);
+        c.execute_proposal(delay_prop.id);
+        assert_eq!(
+            c.get_governance_status().timelock_delay_nanos,
+            MIN_TIMELOCK_DELAY_NANOS
+        );
+        assert_eq!(c.get_governance_status().global_config_version, 1);
+
+        // Existing proposal timestamp remains immutable.
+        assert_eq!(
+            c.get_proposal(existing_prop.id).unwrap().execute_after,
+            T + DEFAULT_TIMELOCK_DELAY_NANOS
+        );
+
+        // Future proposals now use the newly effective 10-minute delay.
+        let after_prop = c.propose_limit_increase(agent, U128(2 * ONE_ETH), U128(6 * ONE_ETH));
+        assert_eq!(
+            after_prop.execute_after,
+            delay_prop.execute_after + MIN_TIMELOCK_DELAY_NANOS
+        );
+    }
+
+    #[test]
+    fn global_config_version_invalidates_stale_delay_proposals() {
+        let mut c = fence();
+        ctx_at("owner.near", T);
+        let p1 = c.propose_timelock_delay(MIN_TIMELOCK_DELAY_NANOS);
+        let p2 = c.propose_timelock_delay(2 * MIN_TIMELOCK_DELAY_NANOS);
+        assert_eq!(p1.global_config_version, 0);
+        assert_eq!(p2.global_config_version, 0);
+
+        ctx_at("owner.near", p1.execute_after);
+        c.execute_proposal(p1.id);
+        assert_eq!(c.get_governance_status().global_config_version, 1);
+
+        // p2 is now stale and cannot execute.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p2.id);
+        }))
+        .is_err());
+        assert_eq!(
+            c.get_governance_status().timelock_delay_nanos,
+            MIN_TIMELOCK_DELAY_NANOS
+        );
+
+        // Bounded cleanup removes stale p2.
+        assert_eq!(c.prune_invalidated(4), 1);
+        assert!(c.get_proposal(p2.id).is_none());
+        assert_eq!(c.get_governance_status().retained_proposal_count, 0);
+    }
+
+    #[test]
+    fn per_agent_cap_8_and_ownership_transfer_preserves_retained_storage_count() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        ctx_at("owner.near", T);
+        for i in 0..MAX_PENDING_PROPOSALS_PER_AGENT {
+            c.propose_limit_increase(
+                agent.clone(),
+                U128(ONE_ETH + u128::from(i) + 1),
+                U128(5 * ONE_ETH + u128::from(i) + 1),
+            );
+        }
+        // 9th proposal for same agent rejected.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        }))
+        .is_err());
+
+        // Ownership transfer MUST NOT reset retained storage count or per-agent cap!
+        let new_owner = account("new-owner.near");
+        c.propose_owner(new_owner.clone());
+        ctx_at("new-owner.near", T + 1);
+        c.accept_ownership();
+        let status = c.get_governance_status();
+        assert_eq!(status.ownership_epoch, 1);
+        assert_eq!(
+            status.retained_proposal_count,
+            MAX_PENDING_PROPOSALS_PER_AGENT
+        );
+        assert_eq!(status.pending_proposal_count, 0);
+        // Still blocked until invalidated records are cleaned up.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        }))
+        .is_err());
+
+        // Cleanup frees slots so new proposals can be queued.
+        assert_eq!(c.prune_invalidated(32), MAX_PENDING_PROPOSALS_PER_AGENT);
+        assert_eq!(c.get_governance_status().retained_proposal_count, 0);
+        let fresh = c.propose_add_destination(agent, EVM_DEST_LOWER.to_string());
+        assert!(fresh.id >= MAX_PENDING_PROPOSALS_PER_AGENT);
+    }
+
+    #[test]
+    fn bounded_cleanup_progresses_past_valid_proposals_and_keeps_monotonic_ids() {
+        let mut c = fence();
+        let a1 = account("a1.near");
+        let a2 = account("a2.near");
+        let guardian = account("guardian.near");
+        setup_agent(&mut c, &a1, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        setup_agent(&mut c, &a2, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        c.set_guardian(Some(guardian));
+
+        ctx_at("owner.near", T);
+        // Put valid proposal for a1 BEFORE invalidated proposal for a2.
+        let p_valid = c.propose_add_destination(a1, EVM_DEST_LOWER.to_string());
+        let p_stale = c.propose_add_destination(a2.clone(), EVM_DEST_LOWER.to_string());
+        c.revoke_agent(a2);
+
+        // Guardian runs maintenance cleanup with max_cleanup = 1 — must skip p_valid and remove p_stale!
+        ctx_at("guardian.near", T + 1);
+        assert_eq!(c.prune_invalidated(1), 1);
+        assert!(c.get_proposal(p_valid.id).is_some());
+        assert!(c.get_proposal(p_stale.id).is_none());
+
+        // Next proposal ID is strictly greater than p_stale.id (never reused).
+        ctx_at("owner.near", T + 2);
+        let p_next = c.propose_timelock_delay(MIN_TIMELOCK_DELAY_NANOS);
+        assert!(p_next.id > p_stale.id);
+    }
+
+    #[test]
+    fn mixed_restrictive_and_expansive_and_sequential_proposals_strict_versioning() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        ctx_at("owner.near", T);
+        // Mixed restrictive + expansive update rejected.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_policy(agent.clone(), U128(ONE_ETH / 2), U128(6 * ONE_ETH));
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.set_policy(agent.clone(), U128(2 * ONE_ETH), U128(4 * ONE_ETH));
+        }))
+        .is_err());
+
+        // Pause/resume bumps agent_policy_version and invalidates queued proposal.
+        let p_pause_stale = c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        let v_before = c.get_agent_policy_version(agent.clone());
+        c.set_paused(agent.clone(), true);
+        assert_eq!(c.get_agent_policy_version(agent.clone()), v_before + 1);
+        c.set_paused(agent.clone(), false);
+        assert_eq!(c.get_agent_policy_version(agent.clone()), v_before + 2);
+        ctx_at("owner.near", p_pause_stale.execute_after);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p_pause_stale.id);
+        }))
+        .is_err());
+        c.prune_invalidated(4);
+
+        // Two queued proposals for the same agent: executing the first bumps
+        // agent_policy_version and intentionally invalidates the second.
+        let p1 = c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        let p2 = c.propose_limit_increase(agent.clone(), U128(2 * ONE_ETH), U128(6 * ONE_ETH));
+        ctx_at("owner.near", p1.execute_after);
+        c.execute_proposal(p1.id);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p2.id);
+        }))
+        .is_err());
+        assert_eq!(c.get_policy(agent).unwrap().per_tx_limit, U128(ONE_ETH));
+    }
+
+    #[test]
+    fn nep297_governance_events_json_schema_verified() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        let guardian = account("guardian.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        let mut all_logs = Vec::new();
+
+        c.set_guardian(Some(guardian));
+        all_logs.extend(near_sdk::test_utils::get_logs());
+
+        ctx_at("guardian.near", T);
+        c.emergency_pause_global();
+        all_logs.extend(near_sdk::test_utils::get_logs());
+
+        ctx_at("owner.near", T + 1);
+        c.set_global_paused(false);
+        let prop = c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        c.cancel_proposal(prop.id);
+        c.revoke_agent(agent);
+        all_logs.extend(near_sdk::test_utils::get_logs());
+
+        let gov_events: Vec<near_sdk::serde_json::Value> = all_logs
+            .iter()
+            .filter_map(|line| line.strip_prefix("EVENT_JSON:"))
+            .map(|json| near_sdk::serde_json::from_str(json).expect("valid NEP-297 JSON"))
+            .collect();
+        assert!(!gov_events.is_empty());
+        for ev in &gov_events {
+            assert_eq!(ev["standard"], GOV_EVENT_STANDARD);
+            assert_eq!(ev["version"], GOV_EVENT_VERSION);
+            assert!(ev["event"].is_string());
+            assert!(ev["data"].is_array());
+            assert_eq!(ev["data"].as_array().unwrap().len(), 1);
+        }
+        let names: Vec<&str> = gov_events
+            .iter()
+            .filter_map(|ev| ev["event"].as_str())
+            .collect();
+        for expected in [
+            "guardian_updated",
+            "global_paused",
+            "global_resumed",
+            "proposal_created",
+            "proposal_cancelled",
+            "agent_revoked",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing NEP-297 event {expected} in {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn daily_request_count_limit_exhaustion_rollover_isolation_and_no_reset() {
+        let mut c = fence();
+        let a1 = account("agent1.near");
+        let a2 = account("agent2.near");
+        setup_agent(&mut c, &a1, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        setup_agent(&mut c, &a2, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        // Send MAX_REQUESTS_PER_DAY (100) rejected attempts across 5 separate minutes.
+        for i in 0..MAX_REQUESTS_PER_DAY {
+            let minute = u64::from(i / MAX_REQUESTS_PER_WINDOW);
+            ctx_at("agent1.near", T + minute * RATE_WINDOW_NANOS);
+            let v = unwrap_value(spend_req(&mut c, EVM_DEST, 0, 0, &format!("d-{i}")));
+            assert_eq!(v.decision, Decision::Blocked);
+        }
+        assert_eq!(
+            c.get_rate_window(a1.clone()).unwrap().daily_request_count,
+            MAX_REQUESTS_PER_DAY
+        );
+
+        // 101st attempt in a fresh minute on the SAME UTC day is blocked by daily cap
+        // and does NOT append a persistent audit row.
+        let audit_before = c.get_audit_log_len();
+        ctx_at("agent1.near", T + 10 * RATE_WINDOW_NANOS);
+        let over = unwrap_value(spend_req(&mut c, EVM_DEST, 10, 0, "d-over"));
+        assert_eq!(over.reason.as_deref(), Some("daily request limit exceeded"));
+        assert_eq!(c.get_audit_log_len(), audit_before);
+
+        // Policy reduction, revocation, and reactivation MUST NOT reset daily counter!
+        ctx_at("owner.near", T + 11 * RATE_WINDOW_NANOS);
+        c.set_policy(a1.clone(), U128(ONE_ETH / 2), U128(2 * ONE_ETH));
+        c.revoke_agent(a1.clone());
+        let react = c.propose_reactivate_agent(a1.clone());
+        ctx_at("owner.near", react.execute_after);
+        c.execute_proposal(react.id);
+        assert_eq!(
+            c.get_rate_window(a1.clone()).unwrap().daily_request_count,
+            MAX_REQUESTS_PER_DAY
+        );
+
+        // Agent isolation: a2 is completely unaffected.
+        ctx_at("agent2.near", T + 12 * RATE_WINDOW_NANOS);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "a2-ok"));
+
+        // UTC day rollover resets a1's daily counter.
+        ctx_at("agent1.near", T + NANOS_PER_DAY);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "a1-next-day"));
+        assert_eq!(c.get_rate_window(a1).unwrap().daily_request_count, 1);
+    }
+
+    #[test]
+    fn measure_largest_governance_proposal_storage() {
+        let mut c = fence();
+        // Worst-case 64-char NEAR account IDs + RegisterAgent / AddDestination with max-size limits.
+        let long_owner = account(&"o".repeat(64));
+        let long_agent = account(&"a".repeat(64));
+        ctx_at("owner.near", T);
+        c.propose_owner(long_owner.clone());
+        ctx_at(long_owner.as_str(), T + 1);
+        c.accept_ownership();
+        flush_storage(&mut c);
+
+        let before_reg = env::storage_usage();
+        let p_reg = c.propose_register_agent(long_agent.clone(), U128(u128::MAX), U128(u128::MAX));
+        flush_storage(&mut c);
+        let reg_bytes = env::storage_usage().saturating_sub(before_reg);
+
+        let before_dest = env::storage_usage();
+        let p_dest = c.propose_add_destination(long_agent, EVM_DEST_LOWER.to_string());
+        flush_storage(&mut c);
+        let dest_bytes = env::storage_usage().saturating_sub(before_dest);
+
+        println!(
+            "PROPOSAL_STORAGE_BYTES max_register={reg_bytes} max_add_dest={dest_bytes} configured_bound={MAX_PROPOSAL_STORAGE_BYTES}"
+        );
+        assert!(
+            u128::from(reg_bytes) <= MAX_PROPOSAL_STORAGE_BYTES,
+            "RegisterAgent proposal ({reg_bytes} B) exceeds MAX_PROPOSAL_STORAGE_BYTES ({MAX_PROPOSAL_STORAGE_BYTES} B)"
+        );
+        assert!(
+            u128::from(dest_bytes) <= MAX_PROPOSAL_STORAGE_BYTES,
+            "AddDestination proposal ({dest_bytes} B) exceeds MAX_PROPOSAL_STORAGE_BYTES ({MAX_PROPOSAL_STORAGE_BYTES} B)"
+        );
+        // Clean up to confirm records actually release storage.
+        c.cancel_proposal(p_reg.id);
+        c.cancel_proposal(p_dest.id);
+        assert_eq!(c.get_governance_status().retained_proposal_count, 0);
+    }
+
+    // ----------------------------------------- supplementary Stage B1 tests
+
+    #[test]
+    fn global_pause_and_resume_invalidate_queued_proposals_only_on_change() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        let guardian = account("guardian.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        c.set_guardian(Some(guardian));
+
+        ctx_at("owner.near", T);
+        let p_agent = c.propose_add_destination(agent.clone(), EVM_DEST_LOWER.to_string());
+        let p_delay = c.propose_timelock_delay(MIN_TIMELOCK_DELAY_NANOS);
+        let v0 = c.get_governance_status().global_config_version;
+
+        // First global pause increments global_config_version and invalidates BOTH proposals.
+        ctx_at("guardian.near", T + 1);
+        c.emergency_pause_global();
+        let v1 = c.get_governance_status().global_config_version;
+        assert_eq!(v1, v0 + 1);
+
+        // Repeated pause against already-paused state MUST NOT increment version!
+        c.emergency_pause_global();
+        assert_eq!(c.get_governance_status().global_config_version, v1);
+        ctx_at("owner.near", T + 2);
+        c.set_global_paused(true);
+        assert_eq!(c.get_governance_status().global_config_version, v1);
+
+        // Resuming increments global_config_version once; repeated resume is a no-op.
+        c.set_global_paused(false);
+        let v2 = c.get_governance_status().global_config_version;
+        assert_eq!(v2, v1 + 1);
+        c.set_global_paused(false);
+        assert_eq!(c.get_governance_status().global_config_version, v2);
+
+        // Previously queued proposals MUST fail execution.
+        ctx_at("owner.near", p_agent.execute_after);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p_agent.id);
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p_delay.id);
+        }))
+        .is_err());
+        assert!(!c.is_destination_allowed(agent, EVM_DEST_LOWER.to_string()));
+    }
+
+    #[test]
+    fn permissionless_prune_invalidated_preserves_valid_and_has_no_side_effects() {
+        let mut c = fence();
+        let a1 = account("a1.near");
+        let a2 = account("a2.near");
+        setup_agent(&mut c, &a1, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        setup_agent(&mut c, &a2, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        // Record a real spend request to verify prune never touches Phase 1 replay state.
+        ctx_at("a1.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "keep-me"));
+
+        ctx_at("owner.near", T + 1);
+        let p_valid = c.propose_add_destination(a1.clone(), EVM_DEST_LOWER.to_string());
+        let p_stale = c.propose_add_destination(a2.clone(), EVM_DEST_LOWER.to_string());
+        c.revoke_agent(a2);
+
+        // Completely arbitrary caller runs permissionless prune_invalidated(32).
+        ctx_at("random-stranger.near", T + 2);
+        assert_eq!(c.prune_invalidated(MAX_PRUNE), 1);
+        // Valid proposal preserved, stale removed.
+        assert!(c.get_proposal(p_valid.id).is_some());
+        assert!(c.get_proposal(p_stale.id).is_none());
+        // Repeated prune is a safe no-op returning 0.
+        assert_eq!(c.prune_invalidated(MAX_PRUNE), 0);
+        // Zero side effects on replay protection, spend window, or ownership.
+        assert!(c
+            .get_request_by_client_id(a1.clone(), "keep-me".to_string())
+            .is_some());
+        assert!(c.is_nonce_claimed(a1.clone(), 0));
+        assert_eq!(c.get_spent_today(a1), U128(100 + DEFAULT_FEE_WEI));
+        assert_eq!(c.get_owner(), account("owner.near"));
+    }
+
+    #[test]
+    fn two_registration_proposals_executing_one_invalidates_the_other() {
+        let mut c = fence();
+        let newbie = account("newbie-two.near");
+        ctx_at("owner.near", T);
+        let p1 = c.propose_register_agent(newbie.clone(), U128(ONE_ETH), U128(2 * ONE_ETH));
+        let p2 = c.propose_register_agent(newbie.clone(), U128(2 * ONE_ETH), U128(4 * ONE_ETH));
+        assert_eq!(c.get_agent_policy_version(newbie.clone()), 0);
+
+        ctx_at("owner.near", p1.execute_after);
+        c.execute_proposal(p1.id);
+        assert_eq!(c.get_agent_policy_version(newbie.clone()), 1);
+
+        // Second registration proposal MUST fail because agent_policy_version bumped (and agent exists).
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.execute_proposal(p2.id);
+        }))
+        .is_err());
+        assert_eq!(c.get_policy(newbie).unwrap().per_tx_limit, U128(ONE_ETH));
+    }
+
+    #[test]
+    fn proposal_payload_and_event_size_bounds_verified() {
+        let mut c = fence();
+        let long_owner = account(&"o".repeat(64));
+        let long_agent = account(&"a".repeat(64));
+        ctx_at("owner.near", T);
+        c.propose_owner(long_owner.clone());
+        ctx_at(long_owner.as_str(), T + 1);
+        c.accept_ownership();
+
+        let p_reg = c.propose_register_agent(long_agent.clone(), U128(u128::MAX), U128(u128::MAX));
+        let reg_borsh = near_sdk::borsh::to_vec(&p_reg).unwrap().len();
+        let p_dest = c.propose_add_destination(long_agent, EVM_DEST_LOWER.to_string());
+        let dest_borsh = near_sdk::borsh::to_vec(&p_dest).unwrap().len();
+
+        let logs = near_sdk::test_utils::get_logs();
+        let max_event_len = logs.iter().map(|l| l.len()).max().unwrap_or(0);
+        let retained_vec_len = near_sdk::borsh::to_vec(&c.retained_proposal_ids)
+            .unwrap()
+            .len();
+        println!(
+            "BOUND_SIZES reg_borsh={reg_borsh} dest_borsh={dest_borsh} max_event_len={max_event_len} retained_vec_2={retained_vec_len}"
+        );
+        assert!(reg_borsh <= MAX_PROPOSAL_SERIALIZED_BYTES);
+        assert!(dest_borsh <= MAX_PROPOSAL_SERIALIZED_BYTES);
+        assert!(max_event_len <= MAX_EVENT_LOG_BYTES);
+        assert!(max_event_len < 16_384); // NEAR runtime per-log limit
     }
 }

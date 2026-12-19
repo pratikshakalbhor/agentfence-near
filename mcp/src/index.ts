@@ -5,7 +5,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
-import { AgentFence } from 'agentfence-sdk';
+import { AgentFence, formatBroadcastObservation } from 'agentfence-sdk';
 
 const ALLOW_BROADCAST = process.argv.includes('--allow-broadcast');
 
@@ -85,6 +85,13 @@ const weiString = z
   .string()
   .regex(/^(0|[1-9]\d*)$/, 'amount_wei must be a non-negative integer string');
 
+const clientRequestIdSchema = z
+  .string()
+  .regex(
+    /^[A-Za-z0-9._:-]{1,128}$/,
+    'client_request_id must match ^[A-Za-z0-9._:-]{1,128}$',
+  );
+
 export interface McpDeps {
   allowBroadcast: boolean;
   fence: AgentFence;
@@ -100,12 +107,16 @@ export function registerTools(
     'pay',
     {
       description:
-        `Pay a destination using the agentfence contract (function-call key only). ` +
+        `Pay a destination using the agentfence V2 contract (function-call key only). ` +
+        `Requires a unique client_request_id preserved across retries of the same logical payment. ` +
         `${POLICY_NOTE} Broadcast is ${allowBroadcast ? 'allowed' : 'NOT allowed'} on this server instance.`,
       inputSchema: z
         .object({
           to: z.string().describe('destination 0x address (no evm: prefix)'),
           amount_wei: weiString.describe('amount in wei as decimal string'),
+          client_request_id: clientRequestIdSchema.describe(
+            'mandatory unique idempotency key preserved across retries ([A-Za-z0-9._:-]{1,128})',
+          ),
           reason: z.string().optional().describe('human-readable reason (not sent on-chain)'),
         })
         .refine(
@@ -116,23 +127,44 @@ export function registerTools(
           { message: `amount_wei exceeds bigint-safe range (max 10^${MAX_AMOUNT_WEI_EXPONENT})` },
         ),
     },
-    async ({ to, amount_wei }) => {
+    async ({ to, amount_wei, client_request_id }) => {
       if (!allowBroadcast) {
-        // Broadcast still refused unless server started with --allow-broadcast.
-        // The spend itself stays --no-broadcast-equivalent: signature only.
         log('pay called without --allow-broadcast; broadcasting disabled');
       }
       const result = await fence.pay({
         to,
         amountWei: BigInt(amount_wei),
+        clientRequestId: client_request_id,
         broadcast: allowBroadcast,
       });
       return textResult({
         decision: result.decision,
+        clientRequestId: result.clientRequestId,
         reason: result.reason,
         payloadHash: result.payloadHash,
         txHash: result.txHash,
+        receiptStatus: result.receiptStatus,
+        blockNumber: result.blockNumber,
         etherscanUrl: result.etherscanUrl,
+      });
+    },
+  );
+
+  server.registerTool(
+    'get_request',
+    {
+      description:
+        `${POLICY_NOTE} Inspect a request record. Any broadcast_status value is an UNVERIFIED off-chain observation (observation_verified is always false), not proven Ethereum settlement.`,
+      inputSchema: z.object({ request_id: z.number().int().min(0) }),
+    },
+    async ({ request_id }) => {
+      const record = await fence.getRequest(request_id);
+      if (!record) return textResult(null);
+      const obs = formatBroadcastObservation(record);
+      return textResult({
+        ...record,
+        observation_verified: false,
+        broadcast_label: obs.label,
       });
     },
   );
@@ -165,6 +197,35 @@ export function registerTools(
     async ({ limit }) => {
       const entries = await fence.getAuditLog({ from: 0, limit: limit ?? 50 });
       return textResult(entries);
+    },
+  );
+
+  server.registerTool(
+    'get_governance_status',
+    {
+      description:
+        `${POLICY_NOTE} Read-only governance status (owner, pending owner, guardian, global pause, agent revocation, pending timelocked proposals). No admin or mutation privileges are exposed to the agent.`,
+    },
+    async () => {
+      const [status, agentRevoked, pendingProposals] = await Promise.all([
+        fence.getGovernanceStatus(),
+        fence.isAgentRevoked(),
+        fence.getPendingProposals({ from: 0, limit: 32 }),
+      ]);
+      return textResult({
+        owner: status.owner,
+        pending_owner: status.pending_owner,
+        guardian: status.guardian,
+        global_paused: status.global_paused,
+        timelock_delay_seconds: Math.round(status.timelock_delay_nanos / 1e9),
+        ownership_epoch: status.ownership_epoch,
+        agent_revoked: agentRevoked,
+        pending_proposals: pendingProposals.map((p) => ({
+          id: p.id,
+          action: p.action,
+          execute_after_iso: new Date(p.execute_after / 1e6).toISOString(),
+        })),
+      });
     },
   );
 

@@ -92,14 +92,16 @@ async function runPay(
   destination: string,
   amountWei: string,
   reason: string,
+  clientRequestId: string,
 ): Promise<string> {
   console.log(
-    `tool call pay(destination=${destination}, amount_wei=${amountWei}, reason=${reason})`,
+    `tool call pay(destination=${destination}, amount_wei=${amountWei}, client_request_id=${clientRequestId}, reason=${reason})`,
   );
   const derived = await fence.deriveAddress();
   const result = await fence.pay({
     to: destination,
     amountWei: BigInt(amountWei),
+    clientRequestId,
     broadcast,
   });
   if (result.decision === 'Blocked') {
@@ -158,6 +160,7 @@ for (;;) {
       input.destination,
       input.amount_wei,
       input.reason,
+      toolUse.id,
     );
     results.push({
       type: 'tool_result',

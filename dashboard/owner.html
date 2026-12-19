@@ -131,6 +131,12 @@
     <p class="hero-sub">Build the near commands that decide who the agent may pay.</p>
   </header>
 
+  <section class="card op-card" style="margin-bottom:var(--gap);" id="gov-card">
+    <h2>Governance status</h2>
+    <div id="gov-status" class="muted">loading…</div>
+    <div id="gov-proposals" class="muted" style="margin-top:10px;"></div>
+  </section>
+
   <section class="card op-card" style="margin-bottom:var(--gap);">
     <h2>Owner panel</h2>
     <p class="muted">Build <code>near</code> commands to decide who the agent may pay. Nothing signs from the page — run these with your owner key.</p>
@@ -276,10 +282,11 @@ function opBashCmd(method, jsonArgs) {
 
 function opJsonFor(method, destination, perTxWei, dailyCapWei, paused) {
   switch (method) {
-    case 'add_destination':
+    case 'propose_add_destination':
     case 'remove_destination':
       return { agent_id: AGENT_ACCOUNT, destination: 'evm:' + destination };
     case 'set_policy':
+    case 'propose_limit_increase':
       return { agent_id: AGENT_ACCOUNT, per_tx_limit: String(perTxWei), daily_cap: String(dailyCapWei) };
     case 'set_paused':
       return { agent_id: AGENT_ACCOUNT, paused: paused };
@@ -290,11 +297,12 @@ let opCmds = [];
 function renderOpCommands(destination, perTxWei, dailyCapWei) {
   const container = $('op-cmds-container');
   const base = [
-    { label: 'Approve address \u2192 add_destination', method: 'add_destination' },
-    { label: 'Remove address \u2192 remove_destination', method: 'remove_destination' },
-    { label: 'Set limits \u2192 set_policy', method: 'set_policy' },
+    { label: 'Propose address (timelocked) \u2192 propose_add_destination', method: 'propose_add_destination' },
+    { label: 'Remove address (immediate) \u2192 remove_destination', method: 'remove_destination' },
+    { label: 'Set initial / reduce limits \u2192 set_policy', method: 'set_policy' },
+    { label: 'Propose limit increase (timelocked) \u2192 propose_limit_increase', method: 'propose_limit_increase' },
     { label: 'Pause agent \u2192 set_paused true', method: 'set_paused', paused: true },
-    { label: 'Resume agent \u2192 set_paused false', method: 'set_paused', paused: false },
+    { label: 'Resume agent (owner only) \u2192 set_paused false', method: 'set_paused', paused: false },
   ];
   opCmds = base.map((c) => {
     const json = opJsonFor(c.method, destination, perTxWei, dailyCapWei, c.paused);
@@ -341,8 +349,44 @@ function renderOp() {
   else $('op-cmds-container').innerHTML = '';
 }
 
+// ---- Read-only governance status ----
+async function loadGovernanceStatus() {
+  const statusEl = $('gov-status');
+  const propsEl = $('gov-proposals');
+  if (!statusEl || !propsEl) return;
+  try {
+    const [gov, revoked, proposals] = await Promise.all([
+      rpcView('get_governance_status', {}),
+      rpcView('is_agent_revoked', { agent_id: AGENT_ACCOUNT }),
+      rpcView('get_pending_proposals', { from_id: 0, limit: 32 }),
+    ]);
+    const delaySec = Math.round(Number(gov.timelock_delay_nanos || 0) / 1e9);
+    statusEl.innerHTML = [
+      `<div><strong>Owner:</strong> <code>${esc(gov.owner)}</code></div>`,
+      `<div><strong>Pending owner:</strong> ${gov.pending_owner ? `<code>${esc(gov.pending_owner)}</code>` : '<span class="muted">none</span>'}</div>`,
+      `<div><strong>Guardian (pause-only):</strong> ${gov.guardian ? `<code>${esc(gov.guardian)}</code>` : '<span class="muted">none</span>'}</div>`,
+      `<div><strong>Global pause:</strong> ${gov.global_paused ? '<span class="badge blocked">PAUSED</span>' : '<span class="badge allowed">ACTIVE</span>'}</div>`,
+      `<div><strong>Agent revocation:</strong> ${revoked === true ? '<span class="badge blocked">REVOKED</span>' : '<span class="badge allowed">NOT REVOKED</span>'}</div>`,
+      `<div><strong>Timelock delay:</strong> ${esc(delaySec)}s &middot; <strong>Epoch:</strong> ${esc(gov.ownership_epoch)}</div>`,
+    ].join('');
+    const list = Array.isArray(proposals) ? proposals : [];
+    if (!list.length) {
+      propsEl.textContent = 'Pending governance proposals: none.';
+    } else {
+      propsEl.innerHTML = '<strong>Pending governance proposals:</strong><ul>' + list.map((p) => {
+        const execTime = new Date(Number(p.execute_after) / 1e6).toLocaleString();
+        return `<li>#${esc(p.id)} <code>${esc(JSON.stringify(p.action))}</code> &mdash; execute after ${esc(execTime)}</li>`;
+      }).join('') + '</ul>';
+    }
+  } catch (e) {
+    statusEl.innerHTML = `<span class="muted">Governance status unavailable (expected on V1 deployments): ${esc(e.message)}</span>`;
+    propsEl.textContent = '';
+  }
+}
+
 // ---- Owner panel initialization ----
 try {
+  loadGovernanceStatus();
   $('op-agent').value = AGENT_ACCOUNT;
   ['op-destination', 'op-per-tx', 'op-daily-cap'].forEach((id) => $(id).addEventListener('input', renderOp));
   $('op-check').addEventListener('click', async () => {

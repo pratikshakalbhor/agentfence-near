@@ -4,7 +4,7 @@
 import { Command } from 'commander';
 import { readFile } from 'node:fs/promises';
 import readline from 'node:readline/promises';
-import { AgentFence } from 'agentfence-sdk';
+import { AgentFence, formatBroadcastObservation } from 'agentfence-sdk';
 import {
   loadPolicyFile,
   execOwnerCommand,
@@ -282,29 +282,113 @@ program
   });
 
 program
-  .command('pay <to> <amountWei>')
-  .description('Pay a destination (SDK, function-call key only)')
-  .option('--broadcast', 'broadcast the signed Sepolia transaction')
-  .action(async (to: string, amountWei: string, options: { broadcast?: boolean }) => {
+  .command('governance')
+  .description('Show governance status (owner, pending owner, guardian, global pause, revocation, pending proposals)')
+  .action(async () => {
     const api = requireApi();
-    const result = await api.pay({
-      to,
-      amountWei: BigInt(amountWei),
-      broadcast: options.broadcast === true,
-    });
+    const [gov, revoked, proposals] = await Promise.all([
+      api.getGovernanceStatus(),
+      api.isAgentRevoked(),
+      api.getPendingProposals({ from: 0, limit: 32 }),
+    ]);
     console.log(
       JSON.stringify(
         {
-          decision: result.decision,
-          reason: result.reason,
-          payloadHash: result.payloadHash,
-          txHash: result.txHash,
-          etherscanUrl: result.etherscanUrl,
+          owner: gov.owner,
+          pending_owner: gov.pending_owner,
+          guardian: gov.guardian,
+          global_paused: gov.global_paused,
+          timelock_delay_seconds: Math.round(gov.timelock_delay_nanos / 1e9),
+          ownership_epoch: gov.ownership_epoch,
+          agent_revoked: revoked,
+          pending_proposal_count: gov.pending_proposal_count,
+          pending_proposals: proposals.map((p) => ({
+            id: p.id,
+            action: p.action,
+            status: p.status,
+            execute_after_iso: new Date(p.execute_after / 1e6).toISOString(),
+          })),
         },
         null,
         2,
       ),
     );
   });
+
+program
+  .command('request <requestId>')
+  .description('Show a request record and its unverified off-chain broadcast observation')
+  .action(async (requestId: string) => {
+    const id = Number.parseInt(requestId, 10);
+    if (!Number.isInteger(id) || id < 0) {
+      throw new Error('requestId must be a non-negative integer');
+    }
+    const api = requireApi();
+    const record = await api.getRequest(id);
+    if (!record) {
+      console.log(`request #${id} not found`);
+      return;
+    }
+    const obs = formatBroadcastObservation(record);
+    console.log(
+      JSON.stringify(
+        {
+          id: record.id,
+          client_request_id: record.client_request_id,
+          status: record.status,
+          evm_nonce: record.evm_nonce,
+          destination: record.destination,
+          amount: record.amount,
+          max_fee: record.max_fee,
+          reserved: record.reserved,
+          refunded: record.refunded,
+          broadcast_status: obs.status,
+          observation_verified: obs.observationVerified,
+          broadcast_label: obs.label,
+          observed_tx_hash: record.observed_tx_hash,
+          reason: record.reason,
+        },
+        null,
+        2,
+      ),
+    );
+  });
+
+program
+  .command('pay <to> <amountWei>')
+  .description('Pay a destination (SDK, function-call key only; V2 requires --request-id)')
+  .requiredOption('--request-id <id>', 'mandatory unique client_request_id ([A-Za-z0-9._:-]{1,128})')
+  .option('--broadcast', 'broadcast the signed Sepolia transaction')
+  .action(
+    async (
+      to: string,
+      amountWei: string,
+      options: { requestId: string; broadcast?: boolean },
+    ) => {
+      const api = requireApi();
+      const result = await api.pay({
+        to,
+        amountWei: BigInt(amountWei),
+        clientRequestId: options.requestId,
+        broadcast: options.broadcast === true,
+      });
+      console.log(
+        JSON.stringify(
+          {
+            decision: result.decision,
+            clientRequestId: result.clientRequestId,
+            reason: result.reason,
+            payloadHash: result.payloadHash,
+            txHash: result.txHash,
+            receiptStatus: result.receiptStatus,
+            blockNumber: result.blockNumber,
+            etherscanUrl: result.etherscanUrl,
+          },
+          null,
+          2,
+        ),
+      );
+    },
+  );
 
 await program.parseAsync(process.argv);

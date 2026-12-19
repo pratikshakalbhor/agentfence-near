@@ -54,13 +54,17 @@ describe('validatePolicy', () => {
     expect(() => validatePolicy(bad2)).toThrowError(/valid 0x or evm:0x/);
   });
 
-  it('normalizes plain 0x allowlist items to the evm:0x form', () => {
+  it('normalizes plain and checksummed 0x allowlist items to lowercase evm:0x form', () => {
     const p = validatePolicy({
       ...structuredClone(GOOD),
-      allowlist: ['0x1111111111111111111111111111111111111111'],
+      allowlist: [
+        '0x1111111111111111111111111111111111111111',
+        'evm:0xAbCdEf1111111111111111111111111111111111',
+      ],
     });
     expect(p.allowlist).toEqual([
       'evm:0x1111111111111111111111111111111111111111',
+      'evm:0xabcdef1111111111111111111111111111111111',
     ]);
   });
 
@@ -75,7 +79,7 @@ describe('validatePolicy', () => {
 });
 
 describe('buildOwnerCommands', () => {
-  it('builds set_policy, add_destination*, set_paused in order', () => {
+  it('builds set_policy, propose_add_destination*, set_paused in order', () => {
     const p: PolicyFile = {
       ...structuredClone(GOOD),
       allowlist: [
@@ -86,8 +90,8 @@ describe('buildOwnerCommands', () => {
     const commands = buildOwnerCommands(p, p.allowlist);
     expect(commands.map((c) => c.method)).toEqual([
       'set_policy',
-      'add_destination',
-      'add_destination',
+      'propose_add_destination',
+      'propose_add_destination',
       'set_paused',
     ]);
     const setPolicy = JSON.parse(commands[0]!.argsJson);
@@ -129,7 +133,7 @@ describe('applyPolicy', () => {
     const methods = ((runCommand.mock as unknown as { calls: unknown[][] }).calls.map(
       (call) => (call[0] as { method: string }).method,
     ) as string[]);
-    expect(methods).toEqual(['set_policy', 'add_destination', 'set_paused']);
+    expect(methods).toEqual(['set_policy', 'propose_add_destination', 'set_paused']);
   });
 
   it('dry-run prints commands and runs nothing', async () => {

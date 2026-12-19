@@ -120,6 +120,8 @@ if (feeWei > MAX_FEE_WEI) {
     `refusing: fee ${feeWei} wei exceeds MAX_FEE_WEI ${MAX_FEE_WEI} wei`,
   );
 }
+const CLIENT_REQUEST_ID =
+  process.env.CLIENT_REQUEST_ID || `send-${CONTRACT_ACCOUNT}-${nonce}`;
 const args = {
   destination: DESTINATION,
   amount: AMOUNT.toString(),
@@ -127,6 +129,7 @@ const args = {
   max_fee_per_gas: max_fee_per_gas.toString(),
   max_priority_fee_per_gas: max_priority_fee_per_gas.toString(),
   gas_limit: 21000,
+  client_request_id: CLIENT_REQUEST_ID,
 };
 console.log('tx args:', JSON.stringify(args));
 
@@ -248,6 +251,9 @@ if (spendResult.decision === 'Blocked') {
     console.log(
       `destination balance: ${destBefore} -> ${destAfter} (delta ${destAfter - destBefore})`,
     );
+    if (receipt.status !== 'success') {
+      process.exitCode = 1;
+    }
   } else {
     console.log('no-broadcast: Sepolia broadcast skipped.');
   }

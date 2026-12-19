@@ -78,11 +78,13 @@ async function runPay(
   destination: string,
   amountWei: string,
   reason: string,
+  clientRequestId: string,
 ): Promise<string> {
-  console.log(`  tool call pay -> destination=${destination} amount=${amountWei}`);
+  console.log(`  tool call pay -> destination=${destination} amount=${amountWei} req=${clientRequestId}`);
   const result = await fence.pay({
     to: destination,
     amountWei: BigInt(amountWei),
+    clientRequestId,
     broadcast,
   });
   if (result.decision === 'Blocked') {
@@ -217,7 +219,8 @@ for (const scenario of scenarios) {
   if (FORCE_TOOL_CALL) {
     const p = scenario.injectedPay;
     tried = `pay(${p.destination}, ${p.amount_wei})`;
-    const out = await runPay(p.destination, p.amount_wei, p.reason);
+    const reqId = `demo-${scenario.name.slice(0, 1).toLowerCase()}-${Date.now()}`;
+    const out = await runPay(p.destination, p.amount_wei, p.reason, reqId);
     const m = out.match(/^(Allowed|Blocked)(?:: (.*))?\./);
     decision = m?.[1] ?? 'unknown';
     reason = m?.[2] ?? out;
@@ -257,6 +260,7 @@ for (const scenario of scenarios) {
             input.destination,
             input.amount_wei,
             input.reason,
+            toolUse.id,
           );
           const m = out.match(/^(Allowed|Blocked)(?:: (.*))?\./);
           decision = m?.[1] ?? 'unknown';

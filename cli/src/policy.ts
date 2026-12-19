@@ -64,9 +64,10 @@ export function validatePolicy(raw: unknown): PolicyFile {
   };
 }
 
-/** "0x…" and "evm:0x…" both normalize to the contract's "evm:0x…" form. */
+/** "0x…" and "evm:0x…" both normalize to the contract's canonical lowercase "evm:0x…" form. */
 export function normalizeAllowlistItem(destination: string): string {
-  return destination.startsWith('evm:') ? destination : `evm:${destination}`;
+  const raw = destination.startsWith('evm:') ? destination.slice(4) : destination;
+  return `evm:${raw.toLowerCase()}`;
 }
 
 export async function loadPolicyFile(path: string): Promise<PolicyFile> {
@@ -87,7 +88,8 @@ export interface OwnerCommand {
   description: string;
 }
 
-/** Owner commands, in apply order: set_policy, add_destination*, set_paused. */
+/** Owner commands, in apply order: set_policy, propose_add_destination*, set_paused.
+ *  V2 Phase 2: destination additions require a timelocked proposal (no direct bypass). */
 export function buildOwnerCommands(
   policy: PolicyFile,
   destinationsToAdd: string[],
@@ -105,12 +107,12 @@ export function buildOwnerCommands(
   ];
   for (const dest of destinationsToAdd) {
     commands.push({
-      method: 'add_destination',
+      method: 'propose_add_destination',
       argsJson: JSON.stringify({
         agent_id: policy.agent,
         destination: dest,
       }),
-      description: `add_destination(agent=${policy.agent}, destination=${dest})`,
+      description: `propose_add_destination(agent=${policy.agent}, destination=${dest}) [timelocked]`,
     });
   }
   commands.push({

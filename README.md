@@ -245,6 +245,7 @@ const { address } = await fence.deriveAddress();
 const result = await fence.pay({
   to: '0x1111111111111111111111111111111111111111',
   amountWei: 1_000_000_000_000_000n,
+  clientRequestId: 'invoice-1042', // V2 mandatory idempotency key (reuse on retry)
   broadcast: false,
 });
 console.log(result.decision, result.reason ?? '');
@@ -301,7 +302,8 @@ agentfence apply agentfence.policy.json --dry-run
 agentfence apply agentfence.policy.json --yes
 agentfence pause --yes
 agentfence resume --yes
-agentfence pay 0x1111111111111111111111111111111111111111 1000000000000000
+agentfence pay 0x1111111111111111111111111111111111111111 1000000000000000 --request-id invoice-1042
+agentfence request 0
 ```
 
 Owner-signed calls go through the `near` CLI with the owner key in your
@@ -339,6 +341,27 @@ Check the exact flags with `near account add-key --help` for your installed
 version. The verified command is in the "Bypass proof: scoped key" section of
 `scripts/testnet-demo.md`.
 
+### Revoking an agent (V2 Phase 2): contract policy vs. NEAR access key
+
+Contract-level revocation (`revoke_agent(agent_id)`) takes effect immediately
+on-chain, blocks new `request_spend` calls, preserves all nonce claims, request
+IDs, and audit records, and lets pending `on_sign` callbacks settle safely.
+Reactivation requires a timelocked `propose_reactivate_agent` proposal.
+
+**Important:** A smart contract cannot delete access keys belonging to an
+external NEAR account. To also stop the compromised key from submitting
+transactions at the protocol level (and burning its gas allowance), delete the
+agent's function-call key separately using the agent account's full-access key:
+
+```bash
+near account delete-key <AGENT_ACCOUNT> <AGENT_FCK_PUBLIC_KEY> network-config testnet
+```
+
+Note that two-step ownership transfer (`propose_owner` / `accept_ownership` /
+`cancel_ownership_transfer`) guards against handover typos and invalidates
+pending proposals queued by the outgoing owner; it is **not** equivalent to
+multisig security.
+
 ## Contract reference
 
 All amounts are `U128` strings (wei). Destinations are `evm:0x` + 40 hex.
@@ -346,12 +369,26 @@ All amounts are `U128` strings (wei). Destinations are `evm:0x` + 40 hex.
 | Method | Caller | Purpose |
 |--------|--------|---------|
 | `new(owner, mpc_account)` | init | One-time initialization |
-| `set_policy(agent_id, per_tx_limit, daily_cap)` | owner | Requires `0 < per_tx <= daily`; keeps `paused` on update |
-| `add_destination(agent_id, destination)` | owner | Allowlist entry |
-| `remove_destination(agent_id, destination)` | owner | |
-| `set_paused(agent_id, paused)` | owner | Panics if the agent has no policy |
-| `request_spend(destination, amount, nonce, max_fee_per_gas, max_priority_fee_per_gas, gas_limit)` | agent | Agent is `predecessor_account_id`; non-payable |
-| `on_sign(...)` | private | MPC callback; refunds on failure |
+| `set_policy(agent_id, per_tx_limit, daily_cap)` | owner | Initial policy creation, or immediate limit **reduction**; increases require timelock |
+| `add_destination(agent_id, destination)` | owner | Disabled in V2 Phase 2 (panics; use `propose_add_destination`) |
+| `remove_destination(agent_id, destination)` | owner | Immediate restrictive removal; bumps agent policy version |
+| `set_paused(agent_id, paused)` | owner (resume) / owner or guardian (pause) | Panics if the agent has no policy |
+| `set_guardian(guardian)` | owner | Configure/clear optional pause-only emergency guardian |
+| `emergency_pause_global()` | owner or guardian | Immediate global pause (does not block pending `on_sign`) |
+| `set_global_paused(paused)` | owner | Resume or pause globally |
+| `revoke_agent(agent_id)` | owner | Immediate revocation preserving all replay/audit history |
+| `set_timelock_delay(delay_nanos)` | owner | Bounded `[60s, 7d]` (default `1h`) |
+| `propose_add_destination` / `propose_limit_increase` / `propose_reactivate_agent` | owner | Queue timelocked privilege expansion |
+| `execute_proposal(proposal_id)` / `cancel_proposal(proposal_id)` | owner | Revalidates epoch, expiry, policy version, and preconditions |
+| `propose_owner(new_owner)` / `cancel_ownership_transfer()` / `accept_ownership()` | owner / pending_owner | Two-step ownership transfer (invalidates old-epoch proposals) |
+| `get_governance_status()`, `is_agent_revoked(agent_id)`, `get_proposal(id)`, `get_pending_proposals(from_id, limit)` | view | Read-only governance state |
+| `request_spend(destination, amount, nonce, max_fee_per_gas, max_priority_fee_per_gas, gas_limit, client_request_id)` | agent | **V2 breaking change:** `client_request_id` is mandatory (`[A-Za-z0-9._:-]{1,128}`); strict sequential `nonce`; fee-inclusive caps; non-payable |
+| `on_sign(...)` | private | Uses `env::promise_result_checked`; ambiguous/malformed outcomes stay `SigningAmbiguous` (no auto-refund or nonce release) |
+| `mark_signing_ambiguous(request_id)` | owner | Marks stuck `Signing` request `SigningAmbiguous` after timeout (no refund/nonce release) |
+| `report_broadcast(request_id, status, tx_hash)` | agent / owner | Records **unverified** off-chain observation (`observation_verified = false`) |
+| `get_request(request_id)`, `get_request_by_client_id(agent_id, client_request_id)` | view | Inspect request lifecycle & unverified broadcast observations |
+| `get_next_nonce(agent_id)`, `is_nonce_claimed(agent_id, nonce)`, `get_nonce_floor(agent_id)` | view | Strict sequential nonce state |
+| `get_audit_log_len()` | view | Total append-only audit entries |
 | `get_policy(agent_id)` | view | |
 | `is_destination_allowed(agent_id, destination)` | view | |
 | `get_spent_today(agent_id)` | view | |

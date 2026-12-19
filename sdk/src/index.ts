@@ -10,8 +10,10 @@ import {
   createPublicClient,
   http,
   serializeTransaction,
+  keccak256,
   recoverAddress,
   getAddress,
+  toHex,
   type Hex,
 } from 'viem';
 import { sepolia } from 'viem/chains';
@@ -58,18 +60,99 @@ export interface AuditEntry {
   reason: string | null;
 }
 
+export type RequestStatus = 'Signing' | 'Signed' | 'SigningAmbiguous';
+export type BroadcastStatus =
+  | 'NotBroadcast'
+  | 'BroadcastPending'
+  | 'Confirmed'
+  | 'Unknown';
+
+export interface RequestRecord {
+  id: number;
+  client_request_id: string;
+  agent_id: string;
+  destination: string;
+  amount: string;
+  max_fee: string;
+  reserved: string;
+  evm_nonce: number;
+  status: RequestStatus;
+  broadcast_status: BroadcastStatus;
+  observed_tx_hash: string | null;
+  observed_by: string | null;
+  observation_verified: false;
+  reason: string | null;
+  day_index: number;
+  refunded: boolean;
+  audit_id: number;
+  payload_hash: string | null;
+  unsigned_tx: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BroadcastObservationLabel {
+  status: BroadcastStatus;
+  observationVerified: false;
+  label: string;
+}
+
+export type ProposalStatus = 'Pending' | 'Executed' | 'Cancelled';
+
+export type GovernanceAction =
+  | { AddDestination: { agent_id: string; destination: string } }
+  | { IncreaseLimits: { agent_id: string; per_tx_limit: string; daily_cap: string } }
+  | { ReactivateAgent: { agent_id: string } };
+
+export interface GovernanceProposal {
+  id: number;
+  action: GovernanceAction;
+  status: ProposalStatus;
+  proposer: string;
+  ownership_epoch: number;
+  agent_policy_version: number;
+  created_at: number;
+  execute_after: number;
+  resolved_at: number | null;
+  resolution_reason: string | null;
+}
+
+export interface GovernanceStatus {
+  owner: string;
+  pending_owner: string | null;
+  guardian: string | null;
+  global_paused: boolean;
+  timelock_delay_nanos: number;
+  ownership_epoch: number;
+  pending_proposal_count: number;
+  revoked_agents_count: number;
+}
+
+/** Explicitly label off-chain broadcast observations as unverified (never proven settlement). */
+export function formatBroadcastObservation(record: Pick<RequestRecord, 'broadcast_status' | 'observation_verified'>): BroadcastObservationLabel {
+  return {
+    status: record.broadcast_status,
+    observationVerified: false,
+    label: `${record.broadcast_status} (UNVERIFIED off-chain observation — not proven settlement)`,
+  };
+}
+
 export interface PayArgs {
   to: string; // plain 0x… address; SDK adds "evm:" prefix
   amountWei: bigint;
   broadcast?: boolean; // default false
+  clientRequestId: string; // mandatory V2 idempotency key ([A-Za-z0-9._:-]{1,128})
 }
 
 export interface PayResult {
   decision: 'Allowed' | 'Blocked';
   reason?: string;
+  clientRequestId: string;
   payloadHash?: string;
   signedTx?: string;
   txHash?: string;
+  receiptStatus?: 'success' | 'reverted';
+  blockNumber?: string;
   etherscanUrl?: string;
 }
 
@@ -103,6 +186,20 @@ export interface SpendContractArgs {
   max_fee_per_gas: string;
   max_priority_fee_per_gas: string;
   gas_limit: number;
+  client_request_id: string;
+}
+
+const CLIENT_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** Validate mandatory V2 client_request_id format before calling NEAR. */
+export function validateClientRequestId(id: string): string {
+  if (typeof id !== 'string' || !CLIENT_REQUEST_ID_RE.test(id)) {
+    throw new AgentFenceError(
+      'CONFIG',
+      `clientRequestId ${JSON.stringify(id)} must match ^[A-Za-z0-9._:-]{1,128}$`,
+    );
+  }
+  return id;
 }
 
 /** Normalize "0x…" (or bare-hex) to the contract's "evm:0x…" form. */
@@ -161,9 +258,12 @@ export async function getNonceAndFees(
   max_priority_fee_per_gas: bigint;
 }> {
   const publicClient = publicClientFor(rpcUrl);
-  const nonce = await publicClient.getTransactionCount({ address });
-  const { maxFeePerGas, maxPriorityFeePerGas } =
-    await publicClient.estimateFeesPerGas();
+  const nonce = await publicClient.getTransactionCount({ address, blockTag: 'pending' });
+  const feeData = await publicClient.estimateFeesPerGas();
+  if (feeData.maxFeePerGas == null || feeData.maxPriorityFeePerGas == null) {
+    throw new AgentFenceError('NETWORK', 'EVM RPC returned incomplete EIP-1559 fee data');
+  }
+  const { maxFeePerGas, maxPriorityFeePerGas } = feeData;
   const bump = (x: bigint) => (x * 110n) / 100n; // round up ~10%
   const max_fee_per_gas = bump(maxFeePerGas) > MIN_MAX_FEE_PER_GAS
     ? bump(maxFeePerGas)
@@ -187,6 +287,28 @@ export interface AttachedTx {
   yParity: number;
 }
 
+/** Serialize the unsigned EIP-1559 transaction locally and compute its keccak256 hash. */
+export function buildUnsignedEvmTx(args: SpendContractArgs): {
+  unsignedTx: Hex;
+  payloadHash: string;
+} {
+  const unsignedTx = serializeTransaction({
+    type: 'eip1559',
+    chainId: 11155111,
+    nonce: args.nonce,
+    to: (args.destination.replace('evm:', '') as `0x${string}`),
+    value: BigInt(args.amount),
+    data: '0x',
+    maxFeePerGas: BigInt(args.max_fee_per_gas),
+    maxPriorityFeePerGas: BigInt(args.max_priority_fee_per_gas),
+    gas: BigInt(args.gas_limit),
+  });
+  return {
+    unsignedTx,
+    payloadHash: keccak256(unsignedTx).slice(2).toLowerCase(),
+  };
+}
+
 export function attachSignature(
   spendResult: SpendContractResult,
   args: SpendContractArgs,
@@ -197,11 +319,27 @@ export function attachSignature(
       'Allowed result without signature',
     );
   const sig = spendResult.signature;
-  const point = sig.big_r.affine_point;
+  const point = sig.big_r?.affine_point ?? '';
+  if (!/^(02|03)[0-9a-fA-F]{64}$/.test(point)) {
+    throw new AgentFenceError('SIGNATURE_MISSING', 'invalid big_r.affine_point format');
+  }
+  const sHex = sig.s?.scalar ?? '';
+  if (!/^[0-9a-fA-F]{1,64}$/.test(sHex)) {
+    throw new AgentFenceError('SIGNATURE_MISSING', 'invalid s.scalar format');
+  }
+  if (sig.recovery_id !== 0 && sig.recovery_id !== 1) {
+    throw new AgentFenceError('SIGNATURE_MISSING', 'invalid recovery_id (expected 0 or 1)');
+  }
   const r = BigInt(`0x${point.slice(2)}`);
   const SECP256K1N =
     BigInt('0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141');
-  let s = BigInt(`0x${sig.s.scalar}`);
+  if (r === 0n || r >= SECP256K1N) {
+    throw new AgentFenceError('SIGNATURE_MISSING', 'signature r out of curve range');
+  }
+  let s = BigInt(`0x${sHex}`);
+  if (s === 0n || s >= SECP256K1N) {
+    throw new AgentFenceError('SIGNATURE_MISSING', 'signature s out of curve range');
+  }
   let yParity = sig.recovery_id;
   let lowSApplied = false;
   if (s > SECP256K1N / 2n) {
@@ -221,7 +359,7 @@ export function attachSignature(
       maxPriorityFeePerGas: BigInt(args.max_priority_fee_per_gas),
       gas: BigInt(args.gas_limit),
     },
-    { r: `0x${r.toString(16)}`, s: `0x${s.toString(16)}`, yParity },
+    { r: toHex(r, { size: 32 }), s: toHex(s, { size: 32 }), yParity },
   );
   return { signedTx, lowSApplied, r, s, yParity };
 }
@@ -235,8 +373,8 @@ export async function recoverSigner(
     await recoverAddress({
       hash,
       signature: {
-        r: `0x${attached.r.toString(16)}`,
-        s: `0x${attached.s.toString(16)}`,
+        r: toHex(attached.r, { size: 32 }),
+        s: toHex(attached.s, { size: 32 }),
         yParity: attached.yParity,
       },
     }),
@@ -332,7 +470,6 @@ export class AgentFence {
   private readonly nearRpcSkipUntil = new Map<string, number>();
   private nearRpcLastGood: string;
   private readonly evmRpcUrl: string;
-  private readonly fckSecretKey: string;
   private provider: JsonRpcProvider;
   private readonly deps: Deps;
 
@@ -365,7 +502,6 @@ export class AgentFence {
         'agentKeyFile or agentKey (function-call key) is required',
       );
     }
-    this.fckSecretKey = opts.agentKey ?? ''; // file case resolved in init()
     this.provider = new JsonRpcProvider({ url: this.nearRpcLastGood });
     this.deps = {
       deriveEvmAddress: (c, a, rpc) => deriveEvmAddress(c, a, rpc),
@@ -425,9 +561,14 @@ export class AgentFence {
           lastErr = new Error(json.error.message || JSON.stringify(json.error));
           continue;
         }
+        const resultBytes = json.result?.result;
+        if (!resultBytes) {
+          lastErr = new Error('RPC returned no result bytes');
+          continue;
+        }
         this.nearRpcLastGood = url;
         this.provider = new JsonRpcProvider({ url });
-        const text = new TextDecoder().decode(new Uint8Array(json.result.result));
+        const text = new TextDecoder().decode(new Uint8Array(resultBytes));
         return JSON.parse(text);
       } catch (e) {
         this.nearRpcSkipUntil.set(url, Date.now() + 60000);
@@ -532,7 +673,41 @@ export class AgentFence {
     return result as AuditEntry[];
   }
 
-  async preview(args: PayArgs): Promise<{ payloadHash: string } | null> {
+  async getRequest(requestId: number): Promise<RequestRecord | null> {
+    const result = await this.callView('get_request', { request_id: requestId });
+    return (result as RequestRecord | null) ?? null;
+  }
+
+  async getNextNonce(): Promise<number> {
+    const result = await this.callView('get_next_nonce', {
+      agent_id: this.opts.agentAccount,
+    });
+    return Number(result ?? 0);
+  }
+
+  /** Read-only snapshot of contract governance state (owner, pending owner, guardian, pause, timelock). */
+  async getGovernanceStatus(): Promise<GovernanceStatus> {
+    return (await this.callView('get_governance_status', {})) as GovernanceStatus;
+  }
+
+  /** Read-only check whether the agent is revoked at the contract policy level. */
+  async isAgentRevoked(agentAccount?: string): Promise<boolean> {
+    const result = await this.callView('is_agent_revoked', {
+      agent_id: agentAccount ?? this.opts.agentAccount,
+    });
+    return result === true;
+  }
+
+  /** Read-only paginated list of pending governance proposals in the current ownership epoch. */
+  async getPendingProposals(opts?: { from?: number; limit?: number }): Promise<GovernanceProposal[]> {
+    const result = await this.callView('get_pending_proposals', {
+      from_id: opts?.from ?? 0,
+      limit: opts?.limit ?? 32,
+    });
+    return (result as GovernanceProposal[] | null) ?? [];
+  }
+
+  async preview(args: Omit<PayArgs, 'clientRequestId'> & { clientRequestId?: string }): Promise<{ payloadHash: string } | null> {
     const derived = await this.deps.deriveEvmAddress(
       this.opts.contractAccount,
       this.opts.agentAccount,
@@ -546,6 +721,7 @@ export class AgentFence {
       fees.nonce,
       fees.max_fee_per_gas,
       fees.max_priority_fee_per_gas,
+      args.clientRequestId ?? 'preview',
     );
     const previewHash = (await this.callView(
       'preview_payload',
@@ -555,6 +731,7 @@ export class AgentFence {
   }
 
   async pay(args: PayArgs): Promise<PayResult> {
+    const clientRequestId = validateClientRequestId(args.clientRequestId);
     const destination = normalizeDestination(args.to);
     const derived = await this.deps.deriveEvmAddress(
       this.opts.contractAccount,
@@ -574,29 +751,59 @@ export class AgentFence {
       fees.nonce,
       fees.max_fee_per_gas,
       fees.max_priority_fee_per_gas,
+      clientRequestId,
     );
+
+    // Independently compute the unsigned EIP-1559 tx bytes and keccak256 hash
+    // locally so a rogue RPC or contract cannot substitute a different payload.
+    const localTx = buildUnsignedEvmTx(spendArgs);
+    const localUnsignedHex = localTx.unsignedTx.slice(2).toLowerCase();
 
     const previewHash = (await this.callView(
       'preview_payload',
       spendArgs as unknown as Record<string, unknown>,
     )) as string;
 
+    if (!previewHash || previewHash.toLowerCase() !== localTx.payloadHash) {
+      throw new AgentFenceError(
+        'PAYLOAD_MISMATCH',
+        `preview payload mismatch: preview ${previewHash} != local ${localTx.payloadHash}`,
+      );
+    }
+
     const result = await this.requestSpend(spendArgs);
 
     if (result.decision === 'Blocked') {
-      return { decision: 'Blocked', reason: result.reason ?? undefined };
+      return {
+        decision: 'Blocked',
+        reason: result.reason ?? undefined,
+        clientRequestId,
+      };
     }
 
-    if (!result.payload_hash || result.payload_hash !== previewHash) {
+    if (
+      !result.payload_hash ||
+      result.payload_hash.toLowerCase() !== localTx.payloadHash
+    ) {
       throw new AgentFenceError(
         'PAYLOAD_MISMATCH',
-        `payload mismatch: on-chain ${result.payload_hash} != preview ${previewHash}`,
+        `payload mismatch: on-chain ${result.payload_hash} != local ${localTx.payloadHash}`,
+      );
+    }
+
+    if (
+      result.unsigned_tx &&
+      result.unsigned_tx.toLowerCase().replace(/^0x/, '') !== localUnsignedHex
+    ) {
+      throw new AgentFenceError(
+        'PAYLOAD_MISMATCH',
+        'unsigned_tx mismatch between contract and locally reconstructed EIP-1559 tx',
       );
     }
 
     const attached = this.deps.attachSignature(result, spendArgs);
     const recovered = await this.deps.recoverSigner(
-      result.payload_hash,
+      localTx.payloadHash,
       attached,
     );
     if (recovered.toLowerCase() !== derived.address.toLowerCase()) {
@@ -608,16 +815,18 @@ export class AgentFence {
 
     const out: PayResult = {
       decision: 'Allowed',
-      payloadHash: result.payload_hash,
+      clientRequestId,
+      payloadHash: localTx.payloadHash,
       signedTx: attached.signedTx,
     };
     if (args.broadcast) {
-      const { hash, status } = await this.deps.broadcastSepolia(
+      const { hash, status, blockNumber } = await this.deps.broadcastSepolia(
         attached.signedTx,
       );
       out.txHash = hash;
+      out.receiptStatus = status === 'success' ? 'success' : 'reverted';
+      out.blockNumber = blockNumber.toString();
       out.etherscanUrl = `https://sepolia.etherscan.io/tx/${hash}`;
-      void status;
     }
     return out;
   }
@@ -629,6 +838,7 @@ function buildSpendArgs(
   nonce: number,
   max_fee_per_gas: bigint,
   max_priority_fee_per_gas: bigint,
+  client_request_id: string,
 ): SpendContractArgs {
   return {
     destination,
@@ -637,6 +847,7 @@ function buildSpendArgs(
     max_fee_per_gas: max_fee_per_gas.toString(),
     max_priority_fee_per_gas: max_priority_fee_per_gas.toString(),
     gas_limit: 21000,
+    client_request_id,
   };
 }
 

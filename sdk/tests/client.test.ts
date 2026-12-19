@@ -4,7 +4,10 @@ import { Account, KeyPair } from 'near-api-js';
 import {
   AgentFence,
   AgentFenceError,
+  buildUnsignedEvmTx,
+  formatBroadcastObservation,
   normalizeDestination,
+  validateClientRequestId,
   feeWithinCap,
   attachSignature,
   GAS_LIMIT,
@@ -33,7 +36,18 @@ function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
   return { client, deps };
 }
 
-const allowedResult = (): SpendContractResult => ({
+const DEFAULT_SPEND_ARGS = {
+  destination: `evm:${OTHER}`,
+  amount: '50',
+  nonce: 0,
+  max_fee_per_gas: '1000000000',
+  max_priority_fee_per_gas: '100000000',
+  gas_limit: 21000,
+  client_request_id: 'test-req-0',
+};
+const LOCAL_TX = buildUnsignedEvmTx(DEFAULT_SPEND_ARGS);
+
+const allowedResult = (overrides: Partial<SpendContractResult> = {}): SpendContractResult => ({
   decision: 'Allowed',
   reason: null,
   signature: {
@@ -41,9 +55,9 @@ const allowedResult = (): SpendContractResult => ({
     s: { scalar: '20bb7e728ea91809eb332daa03750c9f7cc51525bddc43b2019f016904255974' },
     recovery_id: 1,
   },
-  payload_hash: 'd9771201b2a1aebc787173a805a53c589501125aa5121714b585d4b1a36951fa',
-  unsigned_tx:
-    '02e983aa36a780021782520894111111111111111111111111111111111187038d7ea4c6800080c0',
+  payload_hash: LOCAL_TX.payloadHash,
+  unsigned_tx: LOCAL_TX.unsignedTx.slice(2),
+  ...overrides,
 });
 
 const evmDeps: Record<string, unknown> = {
@@ -58,7 +72,7 @@ const evmDeps: Record<string, unknown> = {
     max_priority_fee_per_gas: 100_000_000n,
   }),
   nearCallView: async (method: string) => {
-    if (method === 'preview_payload') return 'd9771201b2a1aebc787173a805a53c589501125aa5121714b585d4b1a36951fa';
+    if (method === 'preview_payload') return LOCAL_TX.payloadHash;
     return null;
   },
   broadcastSepolia: async () => ({
@@ -103,10 +117,12 @@ describe('AgentFence.pay', () => {
     const result = await client.pay({
       to: OTHER,
       amountWei: 50n,
+      clientRequestId: 'test-req-0',
     });
     expect(result).toEqual({
       decision: 'Blocked',
       reason: 'destination not allowlisted',
+      clientRequestId: 'test-req-0',
     });
   });
 
@@ -117,7 +133,7 @@ describe('AgentFence.pay', () => {
       recoverSigner: async () => OTHER,
     });
     await expect(
-      client.pay({ to: OTHER, amountWei: 50n }),
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0' }),
     ).rejects.toMatchObject({ code: 'SIGNER_MISMATCH' });
   });
 
@@ -133,12 +149,12 @@ describe('AgentFence.pay', () => {
       nearRequestSpend: nearRequest,
     });
     await expect(
-      client.pay({ to: OTHER, amountWei: 50n }),
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0' }),
     ).rejects.toMatchObject({ code: 'FEE_CAP' });
     expect(nearRequest).not.toHaveBeenCalled();
   });
 
-  it('broadcasts when asked and returns etherscan URL', async () => {
+  it('broadcasts when asked and returns receipt status and etherscan URL', async () => {
     const { client } = makeClient({
       ...evmDeps,
       nearRequestSpend: async (): Promise<SpendContractResult> => allowedResult(),
@@ -147,15 +163,139 @@ describe('AgentFence.pay', () => {
     const result = await client.pay({
       to: OTHER,
       amountWei: 50n,
+      clientRequestId: 'test-req-0',
       broadcast: true,
     });
     expect(result.decision).toBe('Allowed');
+    expect(result.receiptStatus).toBe('success');
+    expect(result.blockNumber).toBe('1');
     expect(result.txHash).toBe(
       '0xhashhashhashhashhashhashhashhashhashhashhashhashhashhashhashhash',
     );
     expect(result.etherscanUrl).toBe(
       'https://sepolia.etherscan.io/tx/0xhashhashhashhashhashhashhashhashhashhashhashhashhashhashhashhash',
     );
+  });
+
+  it('surfaces reverted receipt status instead of hiding it', async () => {
+    const { client } = makeClient({
+      ...evmDeps,
+      nearRequestSpend: async (): Promise<SpendContractResult> => allowedResult(),
+      recoverSigner: async () => DERIVED,
+      broadcastSepolia: async () => ({
+        hash: '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' as `0x${string}`,
+        status: 'reverted',
+        blockNumber: 42n,
+      }),
+    });
+    const result = await client.pay({
+      to: OTHER,
+      amountWei: 50n,
+      clientRequestId: 'test-req-0',
+      broadcast: true,
+    });
+    expect(result.receiptStatus).toBe('reverted');
+    expect(result.blockNumber).toBe('42');
+  });
+
+  it('rejects tampered payload_hash even if preview_payload also returned it', async () => {
+    const fakeHash = 'aa'.repeat(32);
+    const { client } = makeClient({
+      ...evmDeps,
+      nearCallView: async () => fakeHash,
+      nearRequestSpend: async () => allowedResult({ payload_hash: fakeHash }),
+    });
+    await expect(
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0' }),
+    ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
+  });
+
+  it('rejects mismatched unsigned_tx bytes', async () => {
+    const { client } = makeClient({
+      ...evmDeps,
+      nearRequestSpend: async () => allowedResult({ unsigned_tx: '02deadbeef' }),
+    });
+    await expect(
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0' }),
+    ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
+  });
+
+  it('forwards mandatory clientRequestId and rejects invalid IDs', async () => {
+    const nearRequestSpend = vi.fn(async () => allowedResult());
+    const { client } = makeClient({
+      ...evmDeps,
+      nearRequestSpend,
+      recoverSigner: async () => DERIVED,
+    });
+    await client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'inv-1042' });
+    expect(nearRequestSpend).toHaveBeenCalledWith(
+      expect.objectContaining({ client_request_id: 'inv-1042' }),
+    );
+    expect(() => validateClientRequestId('bad|id')).toThrowError(
+      expect.objectContaining({ code: 'CONFIG' }),
+    );
+    expect(() => validateClientRequestId('')).toThrowError(
+      expect.objectContaining({ code: 'CONFIG' }),
+    );
+  });
+
+  it('labels broadcast observations as unverified', () => {
+    const label = formatBroadcastObservation({
+      broadcast_status: 'Confirmed',
+      observation_verified: false,
+    });
+    expect(label.observationVerified).toBe(false);
+    expect(label.label).toContain('UNVERIFIED');
+  });
+
+  it('reads governance status, revocation status, and pending proposals', async () => {
+    const nearCallView = vi.fn(async (method: string) => {
+      if (method === 'get_governance_status') {
+        return {
+          owner: 'owner.testnet',
+          pending_owner: 'next-owner.testnet',
+          guardian: 'guardian.testnet',
+          global_paused: true,
+          timelock_delay_nanos: 3_600_000_000_000,
+          ownership_epoch: 0,
+          pending_proposal_count: 1,
+          revoked_agents_count: 0,
+        };
+      }
+      if (method === 'is_agent_revoked') return true;
+      if (method === 'get_pending_proposals') {
+        return [
+          {
+            id: 0,
+            action: {
+              AddDestination: {
+                agent_id: 'agentfence-agent-9a9635f2.testnet',
+                destination: `evm:${OTHER}`,
+              },
+            },
+            status: 'Pending',
+            proposer: 'owner.testnet',
+            ownership_epoch: 0,
+            agent_policy_version: 0,
+            created_at: 1000,
+            execute_after: 3_600_000_001_000,
+            resolved_at: null,
+            resolution_reason: null,
+          },
+        ];
+      }
+      return null;
+    });
+    const { client } = makeClient({ ...evmDeps, nearCallView });
+    const status = await client.getGovernanceStatus();
+    expect(status.owner).toBe('owner.testnet');
+    expect(status.pending_owner).toBe('next-owner.testnet');
+    expect(status.guardian).toBe('guardian.testnet');
+    expect(status.global_paused).toBe(true);
+    expect(await client.isAgentRevoked()).toBe(true);
+    const proposals = await client.getPendingProposals();
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]!.execute_after).toBe(3_600_000_001_000);
   });
 
   it('genuine block: does not broadcast', async () => {
@@ -178,6 +318,7 @@ describe('AgentFence.pay', () => {
     const result = await client.pay({
       to: OTHER,
       amountWei: 50n,
+      clientRequestId: 'test-req-0',
       broadcast: true,
     });
     expect(result.decision).toBe('Blocked');
@@ -187,15 +328,40 @@ describe('AgentFence.pay', () => {
 
 describe('attachSignature', () => {
   it('serializes an EIP-1559 tx without a signature field', () => {
-    const attached = attachSignature(allowedResult(), {
-      destination: `evm:0x1111111111111111111111111111111111111111`,
-      amount: '50',
-      nonce: 0,
-      max_fee_per_gas: '1000000000',
-      max_priority_fee_per_gas: '100000000',
-      gas_limit: 21000,
-    });
+    const attached = attachSignature(allowedResult(), DEFAULT_SPEND_ARGS);
     expect(attached.signedTx).toMatch(/^0x02/);
+    expect(attached.lowSApplied).toBe(false);
+  });
+
+  it('normalizes high-s signatures and rejects malformed recovery_id', () => {
+    const highS = 'fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140';
+    const attached = attachSignature(
+      allowedResult({
+        signature: {
+          big_r: { affine_point: '03d7d9558b3d9f19ffddce530f86754b180bc96517547e126174bb24b94e0bcbb9' },
+          s: { scalar: highS },
+          recovery_id: 0,
+        },
+      }),
+      DEFAULT_SPEND_ARGS,
+    );
+    expect(attached.lowSApplied).toBe(true);
+    expect(attached.s).toBe(1n);
+    expect(attached.yParity).toBe(1);
+    expect(attached.signedTx).toMatch(/^0x02/);
+
+    expect(() =>
+      attachSignature(
+        allowedResult({
+          signature: {
+            big_r: { affine_point: '03d7d9558b3d9f19ffddce530f86754b180bc96517547e126174bb24b94e0bcbb9' },
+            s: { scalar: '01' },
+            recovery_id: 2,
+          },
+        }),
+        DEFAULT_SPEND_ARGS,
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
   });
 });
 
@@ -207,6 +373,7 @@ describe('request_spend failover', () => {
     max_fee_per_gas: '1000000000',
     max_priority_fee_per_gas: '100000000',
     gas_limit: 21000,
+    client_request_id: 'retry-req-0',
   };
 
   function makeRpcClient() {
