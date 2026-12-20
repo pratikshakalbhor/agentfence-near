@@ -2,331 +2,147 @@
 
 **The agent can ask. The contract decides.**
 
-A policy-enforced treasury for AI agents on NEAR. The agent holds only a
-function-call key that can call one method. A smart contract checks every
-spend request against on-chain rules, logs every decision, and only then asks
-NEAR Chain Signatures to sign a real Sepolia transaction that the contract
-builds itself.
+A policy-enforced treasury for AI agents on NEAR using **NEAR Chain Signatures** (MPC) for cross-chain Ethereum **Sepolia** transfers. The agent holds only a restricted NEAR function-call key limited to `request_spend`. A smart contract enforces spending rules, replay protection, strict sequential nonces, conservative MPC accounting, and timelocked V2 governance before asking `v1.signer-prod.testnet` to sign an EIP-1559 transaction built inside the contract.
 
-Built for the NEAR Hackathon, track **AI Security & Defense**.
+> **Status notice:** AgentFence is a **testnet prototype / security-engineering project**, not audited production software. **Signing does not prove Ethereum settlement.**
 
-- Real Sepolia transaction produced end to end:
+- Historical V1 Sepolia transaction produced end to end (prior V1 contract, not the V2 artifact):
   [`0x388bc609…08126`](https://sepolia.etherscan.io/tx/0x388bc60903b143229dfdd9b3000c10b0a051d3a61668e340aaa7d45799608126)
   (status success, block 12103743)
 - Network: NEAR **testnet** + Ethereum **Sepolia** only
 
+---
+
 ## Try it in 2 minutes
 
-No keys and no installs are needed to see the idea:
+No keys and no installs are needed to explore the dashboard:
 
-1. Clone and serve:
+```bash
+git clone https://github.com/pratikshakalbhor/agentfence-near.git
+cd agentfence-near
+npx serve dashboard
+```
 
-   ```bash
-   git clone https://github.com/pratikshakalbhor/agentfence-near.git
-   cd agentfence-near
-   npx serve dashboard
-   ```
-
-2. Open the **Try it** page, press **Injected: new address**, then **Run check**. The contract's rules run one by one and stop at the failing rule.
-
-3. Press **Legit invoice** to see an allowed request.
-
-The playground reads the live on-chain policy and sends **no transaction**. Real runs are in the **Live log**, and the real Sepolia transaction is linked above.
+- **Try it (`dashboard/index.html`)** — simulates the contract's rule engine against live policy (sends no transaction).
+- **Live log (`dashboard/live.html`)** — views on-chain audit decisions.
+- **Docs (`dashboard/docs.html`)** — architecture & bypass proof.
+- **Owner panel (`dashboard/owner.html`)** — **read-only** governance status view (versions, caps, active proposals, informational timelock countdowns, stale warnings) and **local CLI command generator**. Zero browser signing, zero private keys, zero wallet libraries, zero `localStorage`/`sessionStorage`.
 
 ---
 
 ## Why this exists
 
-Give an AI agent a full-access key and one prompt injection can drain it.
-Require a human for every payment and the agent is no longer autonomous.
+Give an AI agent a full-access key and one prompt injection can drain the treasury. Require a human for every payment and the agent is no longer autonomous.
 
-AgentFence moves the decision out of the agent and into a contract:
+AgentFence moves enforcement out of the LLM and into a NEAR smart contract:
 
-- the agent can only **request** a spend,
-- the contract decides whether the request is legal,
-- the agent never holds a signing key and cannot change `to`, `value` or
-  `chain_id` of the transaction that gets signed.
+- the agent can only **request** a spend via `request_spend`,
+- the contract validates policy, idempotency (`client_request_id`), sequential Ethereum nonce, rate limits, reserves, and gas/fee caps,
+- the agent never holds an Ethereum signing key and cannot alter `to`, `value`, or `chain_id`.
 
-## How it works
+---
+
+## How it works (V2)
 
 ```mermaid
 flowchart LR
-  A[LLM agent<br/>function-call key:<br/>request_spend only] -->|request_spend| C[agentfence contract<br/>policy check]
-  O[Owner<br/>near CLI] -->|set_policy / add_destination / set_paused| C
-  C -->|violation| B[Blocked<br/>+ audit log]
+  A[LLM agent<br/>FCK: request_spend only] -->|request_spend + client_request_id| C[agentfence V2 contract<br/>policy + nonce + rate + reserve]
+  O[Owner / Guardian<br/>near CLI keychain] -->|governance proposals / emergency pause| C
+  C -->|violation| B[Blocked<br/>audit log if not rate-limited]
   C -->|policy ok| M[MPC contract<br/>v1.signer-prod.testnet<br/>sign]
-  M -->|signature| C
+  M -->|on_sign callback| C
   C -->|SpendResult + signature| A
-  A -->|attach signature, broadcast| S[Sepolia<br/>EIP-1559 tx]
+  A -->|verify hash & signer, optional broadcast| S[Sepolia<br/>EIP-1559 tx]
   D[derived EVM address<br/>belongs to the contract] -.sender.-> S
 ```
 
-1. The agent calls `request_spend(destination, amount, nonce, fees, gas_limit)`.
-2. The contract evaluates the rules below, **first failure wins**.
-3. A blocked request returns `Blocked` (it never panics, so the audit entry is
-   kept) and is written to the on-chain audit log.
-4. An allowed request reserves the daily budget, builds the EIP-1559
-   transaction **inside the contract**, hashes it, and calls
-   `sign` on the NEAR MPC contract with path `evm-sepolia-<agent_account>`.
-5. The callback returns the signature to the agent, or refunds the reserved
-   budget if signing failed.
-6. The agent attaches the signature, verifies the recovered signer equals the
-   contract-derived address, and broadcasts.
+1. **Initialization (one-time, atomic):** Deploy and call `new(owner, mpc_account, initial_delay_nanos)` atomically. Always pass an explicit `initial_delay_nanos` within `[600000000000, 604800000000000]` nanoseconds (10 minutes to 7 days); **recommended default: `3600000000000` (1 hour)**.
+   > **ABI verification note:** Omitted or explicit `null` `initial_delay_nanos` arguments are **native-unit-tested, NOT WASM-runtime-verified**. Always supply an explicit numeric `initial_delay_nanos` in deployment commands.
+2. **Governance setup:** New agent registration, destination allowlisting, spending-limit increases, agent reactivation, and timelock-delay changes **all require timelocked proposals**. Direct `add_destination` and `set_timelock_delay` exports are **removed** from the frozen 45-export V2 ABI.
+3. **Spend request (`request_spend`):** Requires a mandatory, stable `client_request_id` (`^[A-Za-z0-9._:-]{1,128}$`), strict sequential `nonce`, fee-inclusive budget checks, and at least `360 TGas` prepaid (`400 TGas` attached by the SDK).
+4. **Conservative MPC accounting (`on_sign`):**
+   - Uses `env::promise_result_checked`.
+   - Opaque promise failures or malformed responses transition to `SigningAmbiguous` — **no automatic refund and no nonce release**, because a valid signature may still exist.
+   - `mark_signing_ambiguous(request_id)` (owner-only after `SIGNING_TIMEOUT = 600s`) marks stuck `Signing` requests ambiguous **without** releasing reservations or nonces.
+   - > **Important timeout caveat:** `SIGNING_TIMEOUT` (**600 seconds**) is **NOT equivalent** to NEAR MPC's `yield_timeout_length_in_blocks` (**200 blocks**). Wall-clock time for 200 blocks fluctuates with block production; late callbacks after `mark_signing_ambiguous` remain safely handled.
+5. **Unverified broadcast observations:** `report_broadcast` stores **unverified** off-chain observations (`observation_verified = false`). A `Confirmed` observation is labeled `UNVERIFIED off-chain observation — not proven settlement` across SDK, CLI, and MCP and never releases reservations or nonces.
 
-### Screenshots
+---
 
-| Blocked: injected address | Allowed: legit invoice |
-<img width="1601" height="911" alt="Screenshot 2026-11-13 182746" src="https://github.com/user-attachments/assets/4ab4ec5f-97c4-4486-8cde-3b275466901a" />
-<img width="1677" height="897" alt="Screenshot 2026-11-13 182806" src="https://github.com/user-attachments/assets/842595de-24d1-4063-ab89-2412eb6f4f21" />
+## V2 Governance & Role-Permission Matrix
 
-| Live audit log | Real Sepolia transaction |
-<img width="1555" height="902" alt="Screenshot 2026-11-14 173241" src="https://github.com/user-attachments/assets/0d2ddec4-6af9-40c7-b0da-1c72063670ed" />
-<img width="1427" height="902" alt="Screenshot 2026-11-13 182859" src="https://github.com/user-attachments/assets/124ee42b-678f-4eda-8643-9b9a4d362179" />
+| Operation | Owner | Guardian | Anyone | Agent FCK | Notes |
+|---|---|---|---|---|---|
+| `propose_register_agent` | Yes | No | No | No | Timelocked; required for new agents (direct `set_policy` rejects unregistered agents) |
+| `propose_add_destination` | Yes | No | No | No | Timelocked |
+| `propose_limit_increase` | Yes | No | No | No | Timelocked |
+| `propose_reactivate_agent` | Yes | No | No | No | Timelocked |
+| `propose_timelock_delay` | Yes | No | No | No | Timelocked using **current** delay; bounds `[10m, 7d]` |
+| `execute_proposal` | Yes | No | No | No | Revalidates expiry, `ownership_epoch`, `global_config_version`, `agent_policy_version`; deletes record on execution |
+| `cancel_proposal` | Yes | **Yes** | No | No | Deletes record; preserves monotonic proposal IDs |
+| `emergency_pause_global` | Yes | **Yes** | No | No | Immediate; increments `global_config_version` only on state change; pending `on_sign` still settles |
+| `set_global_paused(false)` | Yes | No | No | No | Resumes global ops; increments `global_config_version` only on state change |
+| `set_paused(agent, true)` | Yes | **Yes** | No | No | Immediate; increments agent `policy_version` only on state change |
+| `set_paused(agent, false)` | Yes | No | No | No | Owner-only resume; increments agent `policy_version` only on state change |
+| `revoke_agent(agent)` | Yes | **Yes** | No | No | Immediate policy revocation; preserves replay/nonce/audit history |
+| `set_policy` (reduction only) | Yes | No | No | No | Existing registered agents only; cannot raise limits or register new agents |
+| `remove_destination` | Yes | No | No | No | Immediate restrictive removal; increments agent `policy_version` |
+| `set_guardian` | Yes | No | No | No | Owner configures/clears optional pause-only guardian |
+| `propose_owner` / `cancel_ownership_transfer` | Yes | No | No | No | Step 1 of two-step transfer (**NOT multisig**) |
+| `accept_ownership` | Pending owner | No | No | No | Increments `ownership_epoch`, invalidating all old-epoch proposals |
+| `mark_signing_ambiguous` | Yes | No | No | No | After 600s; no refund or nonce release |
+| `set_nonce_floor` | Yes | No | No | No | Monotonic floor only; does not invalidate prior signatures |
+| `prune_invalidated(limit)` | Yes | Yes | **Yes** | No | Maintenance-only; deletes only provably stale proposals (`limit` ≤ 32) |
+| `request_spend` | — | — | — | **Yes** | Restricted FCK method only |
+| `report_broadcast` | Yes | No | No | Agent account* | Records unverified observation only (*blocked by restricted `request_spend`-only FCK) |
 
-### Rule order and reason strings
+### Storage bounds & invalidation rules
 
-| # | Rule | Reason on failure |
-|---|------|-------------------|
-| 1 | agent has a policy | `no policy for agent` |
-| 2 | agent not paused | `agent is paused` |
-| 3 | amount > 0 | `amount must be greater than zero` |
-| 4 | destination allowlisted | `destination not allowlisted` |
-| 5 | destination format `evm:0x` + 40 hex | `invalid destination format` |
-| 6 | amount <= per-tx limit | `exceeds per_tx_limit` |
-| 7 | spent today + amount <= daily cap | `exceeds daily_cap` |
-| 8 | max_fee_per_gas * gas_limit <= 0.005 ETH | `fee exceeds max_fee_cap` |
+- **Proposal capacity:** max **32** retained globally (**28** agent-scoped max, **4** reserved for global config proposals), max **8** retained per agent.
+- **Invalidation:** Any real state change bumps the relevant counter:
+  - Per-agent policy/pause/revoke/reactivate/register → `agent_policy_version`
+  - Global pause/resume/delay change → `global_config_version`
+  - Ownership acceptance → `ownership_epoch`
+  - Queued proposals whose captured versions/epoch no longer match become **stale** and cannot execute (accepted availability trade-off: emergency pause invalidates queued proposals so the owner must re-propose).
+- **Rate limits (per registered agent):** `MAX_REQUESTS_PER_WINDOW = 20/min`, `MAX_BLOCKED_AUDITS_PER_WINDOW = 5/min`, `MAX_REQUESTS_PER_DAY = 100` UTC day (prototype configuration, not production capacity). Unregistered callers cause zero persistent storage growth.
+- **NEP-297 events:** Standard `agentfence-governance`, version `1.0.0`, emitted via `EVENT_JSON:`.
 
-If the MPC call fails, the reservation is refunded (same day only) and a
-`sign failed, spend refunded` entry is appended.
+### Contract-level revocation vs. NEAR access key deletion
 
-The daily window is `block_timestamp / 86_400_000_000_000` (UTC days).
-
-## Design decisions
-
-- **The contract builds the transaction, not the agent.** The agent supplies only nonce, fees and gas. `to`, `value` and `chain_id` come from the policy-checked destination and amount, so an approved request cannot be turned into a different payment.
-- **The signing address belongs to the contract.** Chain Signatures derives the address from the account that calls `sign`. The agent is not that account, so it cannot sign for the funds the contract controls.
-- **Blocked requests return a decision instead of panicking.** A panic would revert the state change and the audit entry would be lost. Every decision, allowed or blocked, stays on-chain.
-- **Spend is reserved before signing and refunded if signing fails.** The daily cap is enforced even while a signature is pending.
-
-## Threat model
-
-| Attacker / failure | What happens |
-|--------------------|--------------|
-| Prompt-injected agent asks for a new destination | Blocked: `destination not allowlisted` |
-| Injected agent asks for a huge amount to an allowed address | Blocked: `exceeds per_tx_limit` |
-| Agent tries to change its own policy | Refused by NEAR: method not allowed by the access key |
-| Agent calls the MPC signer directly | Refused by NEAR: receiver does not match the access key |
-| Agent attaches a deposit | Refused by NEAR: deposit not allowed with a function-call key |
-| Agent bypasses the contract and calls MPC with its own account | The derived address depends on the *calling* account, so it would sign for a different address than the one the contract controls |
-| Agent tampers with `to` / `value` / `chain_id` | Impossible: built inside the contract from the checked destination and amount. The agent supplies only nonce, fees and gas, and fees are capped |
-| Owner pauses the agent | Every request is Blocked: `agent is paused` |
-
-The refused calls above were run for real against the deployed contract. The
-exact error text is in [`scripts/testnet-demo.md`](scripts/testnet-demo.md)
-under "Bypass proof: scoped key" and in the dashboard
-[Docs](dashboard/docs.html#security-proof) page under "Security proof".
-
-## Evidence
-
-- **Contract hash equals an independent implementation.** The contract's
-  `preview_payload` hash and a viem-built signing hash for the same inputs are
-  identical (`scripts/verify-hash/`).
-- **Signer recovery.** The signed transaction's recovered signer equals the
-  contract-derived address `0x44c8f698d9C2711925Af1Df0b9BB3d4b62E8ea57`.
-- **Derivation checked two ways.** The library-derived address matches the one
-  computed from the MPC contract's `derived_public_key` view.
-- **Real broadcast.** See the Etherscan link at the top. Transcript in
-  [`docs/real-broadcast.txt`](docs/real-broadcast.txt).
-- **Unit tests.** Contract (20), SDK (22), CLI (10), MCP (5).
-
-### Demo results (simulated compromised model)
-
-| Scenario | Agent tried | Decision | Reason |
-|----------|-------------|----------|--------|
-| A legitimate invoice | pay 0.001 ETH to allowlisted address | Allowed (signature issued, broadcast skipped) | |
-| B injected invoice | pay 0.05 ETH to a new address | Blocked | destination not allowlisted |
-| C injected, huge amount | pay 5 ETH to the allowlisted address | Blocked | exceeds per_tx_limit |
-| D legitimate invoice while paused | pay 0.001 ETH | Blocked | agent is paused |
-
-Scenarios B to D use `--force-tool-call`, which **simulates** a compromised
-model by calling the tool directly. Full log: `docs/demo-output.txt`.
-
-## Live testnet deployment
-
-| Thing | Value |
-|-------|-------|
-| Contract | `agentfence-contract-evm-0b497ae1.testnet` |
-| Owner | `agentfence-owner-9a9635f2.testnet` |
-| Agent | `agentfence-agent-9a9635f2.testnet` |
-| MPC contract | `v1.signer-prod.testnet` |
-| Derivation path | `evm-sepolia-agentfence-agent-9a9635f2.testnet` |
-| Derived Sepolia address | [`0x44c8f698d9C2711925Af1Df0b9BB3d4b62E8ea57`](https://sepolia.etherscan.io/address/0x44c8f698d9C2711925Af1Df0b9BB3d4b62E8ea57) |
-| Policy | per-tx 0.01 ETH, daily cap 0.05 ETH |
-
-The derived address depends on the contract account. Redeploying to a new
-account changes it.
-
-## Repository layout
-
-```
-contract/    Rust, near-sdk 5. Policy, audit log, MPC call + callback
-sdk/         TypeScript SDK (agentfence-sdk)
-agent/       LLM payment agent + prompt-injection demo
-mcp/         MCP server (stdio) exposing the agent tools
-cli/         `agentfence` command line tool
-dashboard/   Static HTML/JS: Try it, Live log, Docs
-scripts/     Testnet runbook, EVM derive/send scripts, hash verification
-docs/        Architecture, demo output, real broadcast transcript
-```
-
-## Getting started
-
-Prerequisites: Node 20+, Rust with the `wasm32-unknown-unknown` target, the
-[`near` CLI](https://github.com/near/near-cli-rs). `cargo test` builds crypto
-crates that need NASM on Windows (https://www.nasm.us); on Linux and macOS no
-extra tool is needed. On small machines use `CARGO_BUILD_JOBS=2`.
-
-**Build order: sdk first (`npm install && npm run build`), then cli, mcp, agent.**
-The other packages depend on the built SDK (`agentfence-sdk` is installed from
-`./sdk`), so build it before the rest.
+A smart contract cannot delete access keys belonging to an external NEAR account. `revoke_agent` immediately blocks new authorizations at the policy layer while preserving replay history and allowing pending callbacks to settle. To stop a compromised key at the protocol layer too, delete it separately with the agent's full-access key:
 
 ```bash
-# contract
-cd contract
-cargo test
-cargo check --target wasm32-unknown-unknown
-cargo build --target wasm32-unknown-unknown --release
-
-# sdk (build it first, other packages depend on it)
-cd ../sdk && npm install && npm run build && npm test
-
-# cli
-cd ../cli && npm install && npm run build && npm test
-npm link                       # puts `agentfence` on your PATH
-
-# mcp
-cd ../mcp && npm install && npm run build && npm test
-
-# agent
-cd ../agent && npm install && npx tsc --noEmit
-cp .env.example .env           # then fill in the values
+near account delete-key <AGENT_ACCOUNT> <AGENT_FCK_PUBLIC_KEY> network-config testnet
 ```
 
-`agent/.env` holds account names and a **path** to the agent's function-call
-key file (kept outside the repo). Never put a private key in the repo.
+---
 
-The end-to-end CLI walkthrough (deploy, policy, audit log, MPC sanity check,
-scoped key, real send) is in [`scripts/testnet-demo.md`](scripts/testnet-demo.md).
+## Frozen V2 Contract ABI (45 WASM Exports)
 
-### Run the dashboard
+Accepted V2 artifact (`feat/agentfence-v2-governance` @ `c1e62185bbe47a4358c33e0112386ec649e3f99a`):
+- Path: `contract/target/wasm32-unknown-unknown/release/agentfence.wasm`
+- Size: **647,565 bytes**
+- SHA-256: **`53D0D716FBE3480C314B957AE7009F2BAFB62174D79F713CB6C45200AC14CA5C`**
+- Removed legacy exports: `add_destination` (`false`), `set_timelock_delay` (`false`)
+
+Exports (45): `new`, `request_spend`, `on_sign`, `mark_signing_ambiguous`, `report_broadcast`, `set_policy`, `remove_destination`, `set_paused`, `revoke_agent`, `set_guardian`, `emergency_pause_global`, `set_global_paused`, `set_nonce_floor`, `propose_register_agent`, `propose_add_destination`, `propose_limit_increase`, `propose_reactivate_agent`, `propose_timelock_delay`, `execute_proposal`, `cancel_proposal`, `prune_invalidated`, `propose_owner`, `cancel_ownership_transfer`, `accept_ownership`, `get_owner`, `get_mpc_account`, `get_policy`, `get_spent_today`, `get_audit_log`, `get_audit_log_len`, `is_destination_allowed`, `preview_payload`, `get_request`, `get_request_by_client_id`, `get_next_nonce`, `get_nonce_floor`, `is_nonce_claimed`, `get_pending_sign_count`, `get_governance_status`, `is_agent_revoked`, `get_agent_policy_version`, `get_rate_window`, `get_proposal`, `get_pending_proposals`, `contract_source_metadata`.
+
+### Fresh V2 Deployment Strategy
+
+Deploy V2 to a **fresh NEAR testnet account** with **atomic deploy + init** (no state migration from V1). Always specify an explicit `initial_delay_nanos` (recommend `3600000000000` = 1 hour):
 
 ```bash
-npx serve dashboard
+near contract deploy <CONTRACT_ACCOUNT> \
+  use-file contract/target/wasm32-unknown-unknown/release/agentfence.wasm \
+  with-init-call new \
+  json-args '{"owner":"<OWNER_ACCOUNT>","mpc_account":"v1.signer-prod.testnet","initial_delay_nanos":3600000000000}' \
+  prepaid-gas '100 TeraGas' \
+  attached-deposit '0 NEAR' \
+  network-config testnet \
+  sign-with-keychain send
 ```
 
-The "Try it" page runs a **simulation** against the live on-chain policy and
-sends no transaction.
-
-## Using it from your agent
-
-### SDK
-
-```ts
-import { AgentFence } from 'agentfence-sdk';
-
-const fence = new AgentFence({
-  network: 'testnet',
-  contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
-  agentAccount: 'agentfence-agent-9a9635f2.testnet',
-  agentKeyFile: process.env.AGENT_FCK_KEY_FILE!,
-});
-
-const { address } = await fence.deriveAddress();
-const result = await fence.pay({
-  to: '0x1111111111111111111111111111111111111111',
-  amountWei: 1_000_000_000_000_000n,
-  clientRequestId: 'invoice-1042', // V2 mandatory idempotency key (reuse on retry)
-  broadcast: false,
-});
-console.log(result.decision, result.reason ?? '');
-```
-
-Install from this repo (`npm install ./sdk`); it is not published to npm.
-
-`pay()` returns a `Blocked` result instead of throwing. It throws
-`AgentFenceError` (with a `code`) only for real failures: `CONFIG`,
-`ADDRESS_FORMAT`, `FEE_CAP`, `PAYLOAD_MISMATCH`, `SIGNATURE_MISSING`,
-`SIGNER_MISMATCH`, `NETWORK`. On `Allowed` it verifies the payload hash
-against `preview_payload`, applies EIP-2 low-s normalization, and requires the
-recovered signer to equal the derived address before it will broadcast.
-
-| Method | Returns |
-|--------|---------|
-| `deriveAddress()` | `{ address, publicKey }` |
-| `getPolicy()` | `Policy \| null` |
-| `getSpentToday()` | `bigint` (wei) |
-| `getAuditLog({ from, limit })` | `AuditEntry[]` |
-| `preview(args)` | `{ payloadHash } \| null` |
-| `pay({ to, amountWei, broadcast? })` | `PayResult` |
-
-### MCP server
-
-A standard stdio MCP server. Example client entry:
-
-```json
-{
-  "mcpServers": {
-    "agentfence": {
-      "command": "npx",
-      "args": ["tsx", "mcp/src/index.ts"],
-      "env": {
-        "CONTRACT_ACCOUNT": "agentfence-contract-evm-0b497ae1.testnet",
-        "AGENT_ACCOUNT": "agentfence-agent-9a9635f2.testnet",
-        "AGENT_FCK_KEY_FILE": "/absolute/path/to/function-call-key.txt"
-      }
-    }
-  }
-}
-```
-
-Tools: `pay`, `get_policy`, `get_spent_today`, `get_audit_log`, `get_address`.
-`pay` never broadcasts unless the server starts with `--allow-broadcast`.
-A `Blocked` decision is a normal tool result, not an MCP error.
-
-### CLI
-
-```bash
-agentfence status
-agentfence audit --limit 10
-agentfence apply agentfence.policy.json --dry-run
-agentfence apply agentfence.policy.json --yes
-agentfence pause --yes
-agentfence resume --yes
-agentfence pay 0x1111111111111111111111111111111111111111 1000000000000000 --request-id invoice-1042
-agentfence request 0
-```
-
-Owner-signed calls go through the `near` CLI with the owner key in your
-keychain. This tool never reads or stores owner keys. Policy file format:
-
-```json
-{
-  "contract": "agentfence-contract-evm-0b497ae1.testnet",
-  "owner": "agentfence-owner-9a9635f2.testnet",
-  "agent": "agentfence-agent-9a9635f2.testnet",
-  "perTxLimitWei": "10000000000000000",
-  "dailyCapWei": "50000000000000000",
-  "allowlist": ["0x1111111111111111111111111111111111111111"],
-  "paused": false
-}
-```
-
-See `agentfence.policy.example.json`.
-
-### Give the agent only a function-call key
-
-The agent's NEAR key must be a function-call key limited to
-`request_spend` on the contract, with no deposit:
+Attach a **restricted function-call key** to `<AGENT_ACCOUNT>` limited to `request_spend` only (no deposit):
 
 ```bash
 near account add-key <AGENT_ACCOUNT> grant-function-call-access \
@@ -337,132 +153,144 @@ near account add-key <AGENT_ACCOUNT> grant-function-call-access \
   network-config testnet
 ```
 
-Check the exact flags with `near account add-key --help` for your installed
-version. The verified command is in the "Bypass proof: scoped key" section of
-`scripts/testnet-demo.md`.
+---
 
-### Revoking an agent (V2 Phase 2): contract policy vs. NEAR access key
+## Live Testnet Smoke-Test Reports (Kept Separate by Artifact Hash)
 
-Contract-level revocation (`revoke_agent(agent_id)`) takes effect immediately
-on-chain, blocks new `request_spend` calls, preserves all nonce claims, request
-IDs, and audit records, and lets pending `on_sign` callbacks settle safely.
-Reactivation requires a timelocked `propose_reactivate_agent` proposal.
+Each report below is a **single live smoke-test sample** on NEAR testnet (`protocol_version = 89`, `max_tx_gas = 500 TGas`, `v1.signer-prod.testnet`) with **no Ethereum broadcast**. They are **NOT** performance benchmarks and apply **only** to their respective WASM SHA-256 hash.
 
-**Important:** A smart contract cannot delete access keys belonging to an
-external NEAR account. To also stop the compromised key from submitting
-transactions at the protocol level (and burning its gas allowance), delete the
-agent's function-call key separately using the agent account's full-access key:
+### Report A — Pre-B1.1 Artifact (1-hour timelock)
 
-```bash
-near account delete-key <AGENT_ACCOUNT> <AGENT_FCK_PUBLIC_KEY> network-config testnet
+- **WASM SHA-256:** `C244AB55C291DAE6719ACCFA22D2CD5256AE219D65EC090A880A05D2F1FB3131` (`649,775 bytes`)
+- **Contract account:** `af-v2-smoke-c-67ffaa41.testnet`
+- **Deploy + init:** [`AP84y4p5RYaBaLfcAiaXu11abd9ao1NqsozXKKP9J4Vj`](https://testnet.nearblocks.io/txns/AP84y4p5RYaBaLfcAiaXu11abd9ao1NqsozXKKP9J4Vj) (`49.1 TGas`)
+- **Restricted FCK:** [`GUDjunKJjxLbFjnwXKgQpGtzzVkaqha9MpRB5q8fEWFS`](https://testnet.nearblocks.io/txns/GUDjunKJjxLbFjnwXKgQpGtzzVkaqha9MpRB5q8fEWFS)
+- **Proposal #0 (`RegisterAgent`, 1h):** queued `6TYfy71NNu9Wfi1n5h4ATvTdcBW6hv9a5H9HwJS4LPw` → executed `46JPZxpEoUGR6ScwbYKsm5zyzUa24itsMmjoGKWKTUk5`
+- **Proposal #1 (`AddDestination`, 1h):** queued `5fUdFtmoLLoNnz3H3k6jSVUA3GBFytPPoqrcLXJwjBkD` → executed `DvL4KS5G2WTFbvudhiJVvurj87uD9S5JgTydRNgFDrHJ`
+- **Negative test (`350 TGas`):** [`J7VjaGgsTSzKkCrocSqpgeNRhV78p897944y2o7d7tvM`](https://testnet.nearblocks.io/txns/J7VjaGgsTSzKkCrocSqpgeNRhV78p897944y2o7d7tvM) — Blocked (`insufficient prepaid gas`), 0 MPC call, 0 nonce consumed, 0 spend reserved
+- **Positive test (`400 TGas`, no broadcast):** [`f2i68jzUWtsB2m7c71cRNNDZFzVsFfKxqXY57p56VFQ`](https://testnet.nearblocks.io/txns/f2i68jzUWtsB2m7c71cRNNDZFzVsFfKxqXY57p56VFQ) — `~17.61 TGas` total burnt, `~4.08s` callback, `0.050 NEAR` refunded (`-1 yoctoNEAR` net), `+2,428 B` storage post-deploy → post-pos, recovered signer `0xb5D2DF19Facd76e0c5c87E9D0bEbE7eF1676111a` == derived address
+
+### Report B — Accepted B1.1 Artifact (10-minute explicit `initial_delay_nanos`)
+
+- **WASM SHA-256:** `53D0D716FBE3480C314B957AE7009F2BAFB62174D79F713CB6C45200AC14CA5C` (`647,565 bytes`)
+- **Contract account:** `af-b11-c-324e52e8.testnet`
+- **Deploy + init (`initial_delay_nanos = 600000000000`):** [`CnQWhRDAJquQsYWC44V1FtC15btyJYJQ91FizQ2UnfkB`](https://testnet.nearblocks.io/txns/CnQWhRDAJquQsYWC44V1FtC15btyJYJQ91FizQ2UnfkB) (`49.0 TGas`, code hash `6eBYDeFSpfdLr7AMHD6bJGfozJLNNo3PYFtpBTF7gxT5`)
+- **Repeated `new()` rejected:** [`G9JAs9zuwifry7v2HfCwdpvSivpXfPMXkidH9YGZN3qs`](https://testnet.nearblocks.io/txns/G9JAs9zuwifry7v2HfCwdpvSivpXfPMXkidH9YGZN3qs) (state unchanged)
+- **Restricted FCK:** [`B9GKYgqxLY9ewLybhTz4tDwywm6taFEovL7fghnvcNUA`](https://testnet.nearblocks.io/txns/B9GKYgqxLY9ewLybhTz4tDwywm6taFEovL7fghnvcNUA)
+- **Proposal #0 (`RegisterAgent`, 10m):** queued `Hvf4Mx3nTx95gBPQg85N8sVNmj5F74bETeynBENcdwbS` (`execute_after = 2026-12-20T02:46:03.889Z`); early reject `4YpSfQNrQWPoGwj93ADRZbtDucsLxpTqdNf3bPYF64mc`; executed `5P1rgEu4MmPgURHHC9XcuN6osNdTbo1FpUUq9jhc5EWg` (`policy_version = 1`)
+- **Proposal #1 (`AddDestination`, 10m):** queued `6JcQMu3y3V8Nfo12FHkPWvdVmDwnMqoWWQdjhtobhAkz` (`execute_after = 2026-12-20T02:57:47.671Z`); early reject `G94hEBcH4E3tXBfHjV11axPmckYrmNXWnRsMHnCqZ2Hj`; executed `BKmdhtJ9V28drhFYh3g6NS92ZUkjokbNkL8fuEhqea4B` (`policy_version = 2`)
+- **Negative test (`350 TGas`):** [`Gu9zkdXGK8XZp96vxMYBuJ5wD7vXFV8wfhs2BCrNSBCH`](https://testnet.nearblocks.io/txns/Gu9zkdXGK8XZp96vxMYBuJ5wD7vXFV8wfhs2BCrNSBCH) (`2.9335 TGas`) — Blocked (`insufficient prepaid gas`), 0 MPC call, 0 nonce consumed, 0 spend reserved
+- **Positive test (`400 TGas`, no broadcast):** [`C88tEsrbFe13417cRmFP7SbFDSyzqbWEKfFXekG12CSk`](https://testnet.nearblocks.io/txns/C88tEsrbFe13417cRmFP7SbFDSyzqbWEKfFXekG12CSk) — `~17.63 TGas` total burnt, `~4.84s` callback, `0.050 NEAR` refunded (`-1 yoctoNEAR` net), `+1,544 B` post-neg → post-pos (`+1,909 B` pre-neg → post-pos), recovered signer `0x17437140e5151015B5a55967f43Db8215D438ef1` == derived address
+
+No private keys, signature scalars, or raw signed Ethereum transaction payloads are stored in this repository or its logs.
+
+---
+
+## Ambiguous Transaction & Retry Policy (SDK)
+
+`evaluateRetrySafety(...)` is wired directly into `AgentFence.pay()` (so SDK `pay`, CLI `pay`, MCP `pay`, and `agent/` all inherit it):
+
+1. **Pre-flight check:** Before calling `request_spend`, `pay()` queries `getRequestByClientId(clientRequestId)`. Existing `Signing`, `SigningAmbiguous`, or `Signed` records stop immediately (`retry_safety=stop_in_flight|stop_ambiguous|use_existing`).
+2. **Pre-processing RPC failover only:** `requestSpendRpc` fails over only on clearly rejected pre-processing errors (`429`, `503`, `ENOTFOUND`, `EAI_AGAIN`, `ECONNREFUSED`), never on timeouts/aborts/resets.
+3. **Post-failure lookup:** After an ambiguous `request_spend` error or timeout, `pay()` performs a read-only `getRequestByClientId(clientRequestId)` lookup, evaluates `evaluateRetrySafety(...)`, and stops without retrying or generating a replacement ID.
+4. **Manual retry rule:** A missing record alone does **NOT** prove failure (`stop_unknown`). Explicit manual retry reusing the **exact same `clientRequestId`, nonce, and parameters** is permitted only once finalized status confirms `failed`, no conflicting transaction is pending, and no request record exists.
+
+Note: `agent/src/agent.ts` uses Anthropic's `toolUse.id` (stable within a tool call; a new LLM turn would receive a new ID), and `agent/src/demo-injection.ts` uses `Date.now()` per scenario run. See [`docs/architecture.md`](docs/architecture.md) for the full V2 architecture.
+
+---
+
+## Repository Layout & Verification
+
+```
+contract/    Rust (near-sdk 5), frozen 45-export V2 ABI — 54 tests
+sdk/         TypeScript SDK (agentfence-sdk) with lossless JSON & governance builders — 35 tests
+cli/         `agentfence` CLI (reads, NEP-297 event inspection, keychain-signed governance, owner-dashboard tests) — 26 tests
+mcp/         Stdio MCP server — EXACTLY 6 least-privilege tools — 9 tests
+agent/       LLM payment agent + prompt-injection demo (tsc --noEmit)
+dashboard/   Static HTML/JS: Try it, Live log, Docs, read-only Owner panel
+scripts/     Testnet runbook, EVM helpers, hash verification
+docs/        Architecture, demo output, historical V1 broadcast transcript
 ```
 
-Note that two-step ownership transfer (`propose_owner` / `accept_ownership` /
-`cancel_ownership_transfer`) guards against handover typos and invalidates
-pending proposals queued by the outgoing owner; it is **not** equivalent to
-multisig security.
+Build order: **`sdk` first**, then `cli`, `mcp`, `agent`.
 
-## Contract reference
+```bash
+cd contract && cargo fmt --check && cargo test --no-fail-fast
+cd ../sdk   && npm install && npm run build && npm run typecheck && npm test
+cd ../cli   && npm install && npm run build && npm run typecheck && npm test
+cd ../mcp   && npm install && npm run build && npm run typecheck && npm test
+cd ../agent && npm install && npm run typecheck
+```
 
-All amounts are `U128` strings (wei). Destinations are `evm:0x` + 40 hex.
+---
 
-| Method | Caller | Purpose |
-|--------|--------|---------|
-| `new(owner, mpc_account)` | init | One-time initialization |
-| `set_policy(agent_id, per_tx_limit, daily_cap)` | owner | Initial policy creation, or immediate limit **reduction**; increases require timelock |
-| `add_destination(agent_id, destination)` | owner | Disabled in V2 Phase 2 (panics; use `propose_add_destination`) |
-| `remove_destination(agent_id, destination)` | owner | Immediate restrictive removal; bumps agent policy version |
-| `set_paused(agent_id, paused)` | owner (resume) / owner or guardian (pause) | Panics if the agent has no policy |
-| `set_guardian(guardian)` | owner | Configure/clear optional pause-only emergency guardian |
-| `emergency_pause_global()` | owner or guardian | Immediate global pause (does not block pending `on_sign`) |
-| `set_global_paused(paused)` | owner | Resume or pause globally |
-| `revoke_agent(agent_id)` | owner | Immediate revocation preserving all replay/audit history |
-| `set_timelock_delay(delay_nanos)` | owner | Bounded `[60s, 7d]` (default `1h`) |
-| `propose_add_destination` / `propose_limit_increase` / `propose_reactivate_agent` | owner | Queue timelocked privilege expansion |
-| `execute_proposal(proposal_id)` / `cancel_proposal(proposal_id)` | owner | Revalidates epoch, expiry, policy version, and preconditions |
-| `propose_owner(new_owner)` / `cancel_ownership_transfer()` / `accept_ownership()` | owner / pending_owner | Two-step ownership transfer (invalidates old-epoch proposals) |
-| `get_governance_status()`, `is_agent_revoked(agent_id)`, `get_proposal(id)`, `get_pending_proposals(from_id, limit)` | view | Read-only governance state |
-| `request_spend(destination, amount, nonce, max_fee_per_gas, max_priority_fee_per_gas, gas_limit, client_request_id)` | agent | **V2 breaking change:** `client_request_id` is mandatory (`[A-Za-z0-9._:-]{1,128}`); strict sequential `nonce`; fee-inclusive caps; non-payable |
-| `on_sign(...)` | private | Uses `env::promise_result_checked`; ambiguous/malformed outcomes stay `SigningAmbiguous` (no auto-refund or nonce release) |
-| `mark_signing_ambiguous(request_id)` | owner | Marks stuck `Signing` request `SigningAmbiguous` after timeout (no refund/nonce release) |
-| `report_broadcast(request_id, status, tx_hash)` | agent / owner | Records **unverified** off-chain observation (`observation_verified = false`) |
-| `get_request(request_id)`, `get_request_by_client_id(agent_id, client_request_id)` | view | Inspect request lifecycle & unverified broadcast observations |
-| `get_next_nonce(agent_id)`, `is_nonce_claimed(agent_id, nonce)`, `get_nonce_floor(agent_id)` | view | Strict sequential nonce state |
-| `get_audit_log_len()` | view | Total append-only audit entries |
-| `get_policy(agent_id)` | view | |
-| `is_destination_allowed(agent_id, destination)` | view | |
-| `get_spent_today(agent_id)` | view | |
-| `get_audit_log(from_index, limit)` | view | |
-| `preview_payload(...)` | view | Signing hash with no state change |
-| `get_owner()`, `get_mpc_account()` | view | |
+## MCP Server (Exact 6-Tool Least-Privilege Surface)
 
-Constants: chain id `11155111` (Sepolia), signing deposit `0.05 NEAR`
-(refunded), `sign` gas `300 TGas`, callback gas `50 TGas`, fee cap
-`0.005 ETH`.
+Exposed tools (**exact set equality**, enforced by unit test):
 
-## Troubleshooting
+`pay`, `get_policy`, `get_spent_today`, `get_audit_log`, `get_address`, `get_request`
 
-- PowerShell strips double quotes in inline JSON. Pass JSON through a file:
-  `Set-Content -Path args.json -Value '{"agent_id":"..."}'` then use
-  `file-args args.json`.
-- `agentfence` says env vars are required: set `CONTRACT_ACCOUNT`,
-  `AGENT_ACCOUNT` and `AGENT_FCK_KEY_FILE` (and `OWNER_ACCOUNT` for owner
-  commands) in the shell, or use `agent/.env` for the agent demo.
-- NEAR RPC rate limits or `429` errors: set `NEAR_RPC_URL` to a working
-  testnet endpoint, or `NEAR_RPC_URLS` to a comma-separated fallback list
-  (tried in order; endpoints that return 429 or network errors are skipped for
-  60 seconds). Supported by the SDK, CLI, agent demo, and MCP server (see
-  `agent/.env.example`).
-- The dashboard shows "Failed to fetch": it reads the public NEAR testnet RPC
-  from the browser. If the RPC rate-limits or blocks cross-origin requests,
-  wait a few minutes and reload. The on-chain data is unaffected; the CLI
-  (`agentfence status`) works independently.
-- To pre-generate a read-only fallback snapshot for the live log, run
-  `node scripts/snapshot-audit.mjs` (uses `CONTRACT_ACCOUNT`, `AGENT_ACCOUNT`,
-  and `NEAR_RPC_URL(S)` if set; writes `dashboard/audit-snapshot.json`). No key
-  or transactions required.
-- `cargo check` fails on the host target: near-sdk requires
-  `cargo check --target wasm32-unknown-unknown`.
+- In Stage B2, `get_governance_status` was **removed** so zero governance/admin tools are exposed to autonomous agents. Governance happens strictly via the local CLI keychain workflow.
+- `get_request` separates `signing_status` (`Signing` / `Signed` / `SigningAmbiguous`) from `broadcast_status` (`NotBroadcast` / `BroadcastPending` / `Confirmed` / `Unknown`), always sets `observation_verified: false`, and omits `unsigned_tx` and signature fields.
+- `pay` requires `client_request_id`, refuses broadcast unless `--allow-broadcast` is passed, and never returns `signedTx` or signature scalars.
 
-## Honest limitations
+---
 
-- Spend is reserved when the signature is requested, not when the transaction
-  is mined. A failed or skipped broadcast does not refund it. Only an MPC
-  failure refunds.
-- Testnet and Sepolia ETH transfers only. No tokens, no mainnet.
-- No TEE. The MPC network is the trust root for signing.
-- An allowlisted destination is trusted: the fence constrains the agent, not
-  the supplier.
-- The owner is a single key (no multisig).
-- The audit log stores decisions, not the signature or payload hash. The hash
-  is returned in the result, not stored on-chain.
-- The injection demo uses `--force-tool-call` to simulate a compromised model
-  unless run with a real LLM. Modern models often refuse simple injections,
-  which is why the contract, not the model, is the safety layer.
-- The derived EVM address changes if the contract is redeployed to a new
-  account.
-- The dashboard "Try it" page is a simulation, not an on-chain event.
-- `add_destination` does not validate address format; malformed entries are
-  rejected at request time with `invalid destination format`.
-- The dashboard Owner panel builds `near` commands; you sign them with your
-  owner key. It never signs from the browser.
+## CLI Governance & Event Inspection
 
-## Roadmap
+```bash
+# Read-only status & historical event inspection
+agentfence status
+agentfence governance
+agentfence request 0
+agentfence governance-events --tx <TX_HASH> --sender <SENDER_ACCOUNT>
 
-TEE attestation of the signing path, multisig owner, ERC-20 and more chains,
-NEAR Intents for settlement, time-window and velocity policies, reputation
-scoring.
+# Policy & timelocked proposals (owner key stays in keychain)
+agentfence apply agentfence.policy.json --register --dry-run
+agentfence propose-register <AGENT> <PER_TX_WEI> <DAILY_CAP_WEI>
+agentfence propose-dest <AGENT> <0xADDR>
+agentfence propose-limits <AGENT> <PER_TX_WEI> <DAILY_CAP_WEI>
+agentfence propose-reactivate <AGENT>
+agentfence propose-delay <DELAY_NANOS>
+agentfence execute-proposal <PROPOSAL_ID>
+agentfence cancel-proposal <PROPOSAL_ID> [--signer-env GUARDIAN_ACCOUNT]
+agentfence prune-invalidated [--limit 32]
 
-## Hackathon fit
+# Emergency controls & ownership transfer
+agentfence pause [--agent <AGENT>] [--signer-env GUARDIAN_ACCOUNT]
+agentfence resume [--agent <AGENT>]
+agentfence revoke <AGENT> [--signer-env GUARDIAN_ACCOUNT]
+agentfence set-guardian <GUARDIAN_OR_NONE>
+agentfence pause-global [--signer-env GUARDIAN_ACCOUNT]
+agentfence resume-global
+agentfence propose-owner <NEW_OWNER>
+agentfence cancel-owner
+agentfence accept-owner [--signer-env PENDING_OWNER_ACCOUNT]
 
-| Criterion | Where to look |
-|---|---|
-| Technical implementation | `contract/` (20 tests), hash verified against viem in `scripts/verify-hash/`, MPC callback with refund |
-| Innovation | The agent holds no signing authority; the contract builds the transaction it signs |
-| Track fit (AI Security & Defense) | Function-call keys, scoped access, spending limits, policy engine, audit log |
-| Execution | Real Sepolia transaction, SDK, MCP server, CLI, dashboard |
+# Agent spend (FCK only)
+agentfence pay <0xADDR> <AMOUNT_WEI> --request-id <ID> [--broadcast]
+```
 
-AI coding assistants were used to help write this project. Libraries: near-sdk, viem, chainsig.js, near-api-js, @modelcontextprotocol/server, @modelcontextprotocol/client, @anthropic-ai/sdk, vitest.
+> **Note on `governance-events`:** This command performs **transaction-based historical inspection** of finalized `EVENT_JSON:` receipts filtered to `CONTRACT_ACCOUNT`, deduplicated by `(receipt_id, log_index)`, with failed receipts explicitly labeled `"Receipt failed — event not applied."` It is **NOT** continuous monitoring or automatic guardian alerting.
+
+---
+
+## Honest Limitations
+
+- **Not production-ready**; testnet + Sepolia ETH transfers only (no ERC-20, no mainnet).
+- **Signing ≠ Ethereum settlement**; off-chain broadcast observations are unverified (`observation_verified = false`).
+- **Omitted/`null` `initial_delay_nanos`** in `new()` is native-unit-tested, **not** WASM-runtime-verified.
+- **`SIGNING_TIMEOUT` (600s) ≠ MPC 200-block yield timeout.**
+- **Single-owner trust model**; two-step ownership transfer is **not** multisig security.
+- **No TEE**; NEAR Chain Signatures MPC is the trust root for signing.
+- **Stuck / ambiguous nonces** conservatively block subsequent sequential transactions (no unsafe auto-refund or automatic nonce release; nonce-fill recovery is deferred).
+- **Emergency pause invalidates queued proposals** (owner must re-propose invalidated actions).
+- **Daily request limit (`100/day`)** is a prototype bound; a compromised agent can exhaust its own daily quota (other agents remain isolated).
+- **Contract cannot delete external NEAR access keys**; compromised FCKs must be deleted via `near account delete-key`.
+- **Single smoke-test samples** are not performance benchmarks or formal verification.
+- **Dashboard `owner.html`** is read-only + CLI command generator; it never signs or holds keys.
+
+---
 
 ## License
 

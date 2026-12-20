@@ -2,6 +2,13 @@
 // No network access in this module: pure functions, testable offline.
 import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import {
+  DEFAULT_TIMELOCK_DELAY_NANOS,
+  buildInitCall,
+  validateNearAccountId,
+  toUintBigInt,
+  type GovernanceCallSpec,
+} from 'agentfence-sdk';
 
 export interface PolicyFile {
   contract: string;
@@ -88,22 +95,89 @@ export interface OwnerCommand {
   description: string;
 }
 
-/** Owner commands, in apply order: set_policy, propose_add_destination*, set_paused.
- *  V2 Phase 2: destination additions require a timelocked proposal (no direct bypass). */
+export function ownerCommandFromSpec(spec: GovernanceCallSpec, description: string): OwnerCommand {
+  return {
+    method: spec.method,
+    argsJson: spec.argsJson,
+    description,
+  };
+}
+
+export function parseProposalId(raw: string): bigint {
+  if (typeof raw !== 'string' || !/^(0|[1-9]\d*)$/.test(raw)) {
+    throw error(`proposalId ${JSON.stringify(raw)} must be a non-negative integer`);
+  }
+  return toUintBigInt(raw, 'proposal_id');
+}
+
+export function validateAccountId(accountId: string, fieldName = 'account_id'): string {
+  return validateNearAccountId(accountId, fieldName);
+}
+
+/** Render an atomic deploy + init command always supplying explicit initial_delay_nanos (1h default). */
+export function renderAtomicDeployInitCommand(params: {
+  contract: string;
+  wasmPath: string;
+  owner: string;
+  mpcAccount: string;
+  initialDelayNanos?: bigint | string | number;
+}): string {
+  const contract = validateNearAccountId(params.contract, 'contract');
+  const initSpec = buildInitCall({
+    owner: params.owner,
+    mpcAccount: params.mpcAccount,
+    initialDelayNanos: params.initialDelayNanos ?? DEFAULT_TIMELOCK_DELAY_NANOS,
+  });
+  return [
+    'near',
+    'contract',
+    'deploy',
+    contract,
+    'use-file',
+    params.wasmPath,
+    'with-init-call',
+    initSpec.method,
+    'json-args',
+    `'${initSpec.argsJson}'`,
+    'prepaid-gas',
+    "'100 TeraGas'",
+    'attached-deposit',
+    "'0 NEAR'",
+    'network-config',
+    'testnet',
+    'sign-with-keychain',
+    'send',
+  ].join(' ');
+}
+
+/** Owner commands, in apply order: set_policy (or propose_register_agent if opts.register),
+ *  propose_add_destination*, set_paused.
+ *  V2 Phase 2.1: registration and destination additions require timelocked proposals (no direct bypass). */
 export function buildOwnerCommands(
   policy: PolicyFile,
   destinationsToAdd: string[],
+  opts?: { register?: boolean },
 ): OwnerCommand[] {
   const commands: OwnerCommand[] = [
-    {
-      method: 'set_policy',
-      argsJson: JSON.stringify({
-        agent_id: policy.agent,
-        per_tx_limit: policy.perTxLimitWei,
-        daily_cap: policy.dailyCapWei,
-      }),
-      description: `set_policy(agent=${policy.agent}, per_tx_limit=${policy.perTxLimitWei}, daily_cap=${policy.dailyCapWei})`,
-    },
+    opts?.register
+      ? {
+          method: 'propose_register_agent',
+          argsJson: JSON.stringify({
+            agent_id: policy.agent,
+            per_tx_limit: policy.perTxLimitWei,
+            daily_cap: policy.dailyCapWei,
+          }),
+          description: `propose_register_agent(agent=${policy.agent}, per_tx_limit=${policy.perTxLimitWei}, daily_cap=${policy.dailyCapWei}) [timelocked]`,
+        }
+      : {
+          method: 'set_policy',
+          argsJson: JSON.stringify({
+            agent_id: policy.agent,
+            per_tx_limit: policy.perTxLimitWei,
+            daily_cap: policy.dailyCapWei,
+          }),
+          description: `set_policy(agent=${policy.agent}, per_tx_limit=${policy.perTxLimitWei}, daily_cap=${policy.dailyCapWei})`,
+        },
   ];
   for (const dest of destinationsToAdd) {
     commands.push({

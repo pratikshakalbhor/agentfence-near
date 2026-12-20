@@ -10,6 +10,7 @@ import {
 export async function applyPolicy(params: {
   policy: PolicyFile;
   dryRun: boolean;
+  register?: boolean;
   runCommand: (command: OwnerCommand, policy: PolicyFile) => Promise<void>;
   checkAllowed: (
     contract: string,
@@ -31,7 +32,7 @@ export async function applyPolicy(params: {
       toAdd.push(dest);
     }
   }
-  const commands = buildOwnerCommands(policy, toAdd);
+  const commands = buildOwnerCommands(policy, toAdd, { register: params.register });
   if (params.dryRun) {
     for (const command of commands) {
       console.log(

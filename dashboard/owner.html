@@ -6,8 +6,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
 <!--
-  AgentFence dashboard — single static file, no build step, no framework,
-  no wallet connection. Serve: npx serve dashboard
+  AgentFence V2 read-only owner governance panel.
+  - NO browser signing, NO private keys, NO wallet libraries, NO web storage.
+  - Reads live public testnet state via RPC and generates local `near` CLI
+    commands that you review and sign with your own keychain.
+  - Serve: npx serve dashboard
 -->
 <link rel="stylesheet" href="theme.css">
 <style>
@@ -16,47 +19,63 @@
   nav { background: rgba(8, 8, 8, 0.96) !important; }
   .hero { margin-top: 24px; scroll-margin-top: 80px; }
 
-  /* Owner panel */
-  .op-card {
-    min-width: 0;
-    overflow: hidden;
-  }
-  .op-row {
+  .op-card { min-width: 0; overflow: hidden; }
+  .op-grid {
     display: grid;
-    grid-template-columns: 1fr;
-    gap: 6px;
-    margin-bottom: 10px;
-    min-width: 0;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 10px 16px;
+    margin-bottom: 12px;
   }
-  .op-row label {
+  .op-kv { font-size: 0.9rem; line-height: 1.5; word-break: break-word; }
+  .op-kv strong { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; display: block; }
+  .op-row { display: grid; grid-template-columns: 1fr; gap: 6px; margin-bottom: 10px; min-width: 0; }
+  .op-row label { font-size: 0.82rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; font-weight: 600; min-width: 0; }
+  .op-row input, .op-row select { width: 100%; max-width: 100%; min-width: 0; }
+  .op-row.op-row-half { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .op-actions { display: flex; gap: 10px; align-items: center; margin: 10px 0; flex-wrap: wrap; min-width: 0; }
+  .op-meta {
+    font-size: 0.8rem;
+    color: var(--muted);
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    margin-bottom: 10px;
+    word-break: break-word;
+  }
+  .op-warn {
+    border-left: 3px solid var(--crimson);
+    background: rgba(212, 21, 20, 0.08);
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
     font-size: 0.85rem;
+    margin: 8px 0;
+  }
+  .op-note {
+    border-left: 3px solid var(--muted);
+    padding: 6px 10px;
+    font-size: 0.82rem;
+    color: var(--muted);
+    margin: 8px 0;
+  }
+  .prop-table-wrap { overflow-x: auto; }
+  .prop-table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+  .prop-table th, .prop-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+    word-break: break-word;
+  }
+  .prop-table th {
     color: var(--muted);
     text-transform: uppercase;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.06em;
+    font-size: 0.72rem;
     font-weight: 600;
-    min-width: 0;
-  }
-  .op-row input {
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-  }
-  .op-row.op-row-half {
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-  }
-  .op-actions {
-    display: flex;
-    gap: 10px;
-    align-items: center;
-    margin: 10px 0;
-    flex-wrap: wrap;
-    min-width: 0;
   }
   #op-check-result { font-weight: 600; margin-left: 8px; }
-  .op-commands {
-    min-width: 0;
-  }
+  .op-commands { min-width: 0; }
   .op-commands h3 {
     font-size: 0.85rem;
     color: var(--muted);
@@ -65,26 +84,16 @@
     font-weight: 600;
     margin: 14px 0 8px;
   }
-  .op-cmd {
-    margin-bottom: 12px;
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-  .op-cmd .copyrow {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
+  .op-cmd { margin-bottom: 12px; display: flex; flex-direction: column; min-width: 0; }
+  .op-cmd .copyrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
   .op-cmd pre {
     margin: 6px 0 0;
     font-size: 0.78rem;
     padding: 8px 10px;
     overflow-x: auto;
     max-width: 100%;
-    white-space: pre;
+    white-space: pre-wrap;
+    word-break: break-all;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     min-width: 0;
@@ -102,11 +111,7 @@
   }
   @media (max-width: 600px) {
     .op-row.op-row-half { grid-template-columns: 1fr; }
-    .op-cmd .copyrow {
-      flex-direction: column;
-      align-items: stretch;
-      gap: 6px;
-    }
+    .op-cmd .copyrow { flex-direction: column; align-items: stretch; gap: 6px; }
     .op-cmd .copyrow button { width: 100%; }
   }
 </style>
@@ -124,42 +129,95 @@
     <a href="index.html">Try it</a>
     <a href="live.html">Live log</a>
     <a href="docs.html">Docs</a>
+    <a href="owner.html" aria-current="page">Owner</a>
   </nav>
 
   <header class="hero">
     <h1 class="hero-title">Owner <span class="accent-word">panel</span></h1>
-    <p class="hero-sub">Build the near commands that decide who the agent may pay.</p>
+    <p class="hero-sub">Read-only V2 governance view and local CLI command generator. No browser signing, no stored keys, no wallet connection.</p>
   </header>
 
   <section class="card op-card" style="margin-bottom:var(--gap);" id="gov-card">
-    <h2>Governance status</h2>
+    <div class="op-actions" style="justify-content:space-between;margin-top:0;">
+      <h2 style="margin:0;">Governance status</h2>
+      <button type="button" class="btn btn-outline" id="gov-refresh">Refresh</button>
+    </div>
     <div id="gov-status" class="muted">loading…</div>
-    <div id="gov-proposals" class="muted" style="margin-top:10px;"></div>
+    <div id="gov-rate" class="op-note" style="display:none;"></div>
+    <div id="gov-proposals" class="muted" style="margin-top:12px;"></div>
+    <p class="op-note">Timelock countdowns shown here are informational only; the contract's on-chain <code>block_timestamp</code> is authoritative. Any stale proposal warning means execution will be rejected until re-proposed.</p>
   </section>
 
   <section class="card op-card" style="margin-bottom:var(--gap);">
-    <h2>Owner panel</h2>
-    <p class="muted">Build <code>near</code> commands to decide who the agent may pay. Nothing signs from the page — run these with your owner key.</p>
+    <h2>Local CLI command generator</h2>
+    <p class="muted">Review target network, contract, signer, method, and JSON args before running in your terminal with your keychain. Nothing executes or signs in the browser.</p>
+
+    <div class="op-meta" id="op-target-meta"></div>
 
     <form id="owner-panel" novalidate>
-      <div class="op-row">
-        <label for="op-agent">Agent account</label>
-        <input id="op-agent" type="text" readonly autocomplete="off">
+      <div class="op-row op-row-half">
+        <div>
+          <label for="op-agent">Agent account</label>
+          <input id="op-agent" type="text" autocomplete="off">
+        </div>
+        <div>
+          <label for="op-signer">Signer account (for CLI)</label>
+          <input id="op-signer" type="text" autocomplete="off">
+        </div>
       </div>
+
       <div class="op-row">
-        <label for="op-destination">Destination address</label>
+        <label for="op-destination">Destination address (0x + 40 hex)</label>
         <input id="op-destination" type="text" placeholder="0x1111111111111111111111111111111111111111" autocomplete="off">
-        <span id="op-dest-error" class="err" style="display:none;">Invalid address: must be 0x + 40 hex characters</span>
+        <span id="op-dest-error" class="err" style="display:none;"></span>
       </div>
+
       <div class="op-row op-row-half">
-        <label for="op-per-tx">Per-tx limit (ETH)</label>
-        <input id="op-per-tx" type="text" placeholder="0.01" inputmode="decimal" autocomplete="off">
-      </div>
-      <div class="op-row op-row-half">
-        <label for="op-daily-cap">Daily cap (ETH)</label>
-        <input id="op-daily-cap" type="text" placeholder="0.05" inputmode="decimal" autocomplete="off">
+        <div>
+          <label for="op-per-tx">Per-tx limit (ETH)</label>
+          <input id="op-per-tx" type="text" placeholder="0.01" inputmode="decimal" autocomplete="off">
+        </div>
+        <div>
+          <label for="op-daily-cap">Daily cap (ETH)</label>
+          <input id="op-daily-cap" type="text" placeholder="0.05" inputmode="decimal" autocomplete="off">
+        </div>
       </div>
       <span id="op-limits-error" class="err" style="display:none;margin-bottom:8px;"></span>
+
+      <div class="op-row op-row-half">
+        <div>
+          <label for="op-proposal-id">Proposal ID (for execute / cancel)</label>
+          <input id="op-proposal-id" type="text" placeholder="0" inputmode="numeric" autocomplete="off">
+        </div>
+        <div>
+          <label for="op-prune-limit">Prune limit (1–32)</label>
+          <input id="op-prune-limit" type="text" value="32" inputmode="numeric" autocomplete="off">
+        </div>
+      </div>
+
+      <div class="op-row op-row-half">
+        <div>
+          <label for="op-delay-nanos">Timelock delay nanos (10m–7d; default 1h)</label>
+          <input id="op-delay-nanos" type="text" value="3600000000000" inputmode="numeric" autocomplete="off">
+        </div>
+        <div>
+          <label for="op-guardian">Guardian account (or "null" to clear)</label>
+          <input id="op-guardian" type="text" placeholder="guardian.testnet" autocomplete="off">
+        </div>
+      </div>
+
+      <div class="op-row op-row-half">
+        <div>
+          <label for="op-new-owner">Proposed new owner account</label>
+          <input id="op-new-owner" type="text" placeholder="new-owner.testnet" autocomplete="off">
+        </div>
+        <div>
+          <label for="op-mpc">MPC account (for atomic deploy+init)</label>
+          <input id="op-mpc" type="text" value="v1.signer-prod.testnet" autocomplete="off">
+        </div>
+      </div>
+
+      <div id="op-gov-error" class="op-warn" style="display:none;"></div>
 
       <div class="op-actions">
         <button type="button" class="btn btn-outline" id="op-check">Check this address</button>
@@ -167,24 +225,37 @@
       </div>
 
       <div class="op-commands">
-        <h3>Commands to run with your owner key</h3>
+        <h3>Generated CLI commands (PowerShell &amp; Bash)</h3>
         <div id="op-cmds-container"></div>
       </div>
     </form>
 
-    <p class="muted">The contract enforces this list. This page only builds the command; you sign it with your owner key.</p>
-    <p class="muted">The contract cannot list all approved addresses; use Check this address to verify one.</p>
+    <div class="op-note">
+      <strong>Notes:</strong>
+      Direct <code>set_policy</code> only reduces limits on already-registered agents; new agent registration requires timelocked <code>propose_register_agent</code>.
+      Two-step ownership transfer is <strong>not</strong> multisig.
+      Omitted/<code>null</code> <code>initial_delay_nanos</code> in <code>new()</code> is native-unit-tested, NOT WASM-runtime-verified — always pass an explicit delay (default <code>3600000000000</code> = 1 hour).
+      A smart contract cannot delete an external NEAR account's function-call key; delete compromised keys separately with <code>near account delete-key</code>.
+    </div>
   </section>
 
 </div>
 
 <script src="config.js"></script>
 <script>
-// Config comes from dashboard/config.js. RPC providers from official NEAR docs:
-// https://docs.near.org/api/rpc/providers (Testnet public endpoints).
-const { CONTRACT_ACCOUNT, AGENT_ACCOUNT, RPC_URLS, OWNER_ACCOUNT } = window.AGENTFENCE_CONFIG;
-const RPC_ENDPOINTS = (Array.isArray(RPC_URLS) && RPC_URLS.length) ? RPC_URLS.slice() : ['https://test.rpc.fastnear.com'];
-// ======================================================================
+// Config comes from dashboard/config.js. No keys, no wallet, no web storage.
+const CFG = window.AGENTFENCE_CONFIG || {};
+const CONTRACT_ACCOUNT = String(CFG.CONTRACT_ACCOUNT || '');
+const AGENT_ACCOUNT = String(CFG.AGENT_ACCOUNT || '');
+const OWNER_ACCOUNT = String(CFG.OWNER_ACCOUNT || '');
+const NETWORK_ID = 'testnet';
+const RPC_ENDPOINTS = (Array.isArray(CFG.RPC_URLS) && CFG.RPC_URLS.length)
+  ? CFG.RPC_URLS.slice()
+  : ['https://test.rpc.fastnear.com'];
+
+const MIN_TIMELOCK_NANOS = 600000000000n;     // 10 minutes
+const DEFAULT_TIMELOCK_NANOS = 3600000000000n; // 1 hour
+const MAX_TIMELOCK_NANOS = 604800000000000n;  // 7 days
 
 const $ = (id) => document.getElementById(id);
 
@@ -192,8 +263,84 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
-// ---- RPC client: fallback endpoints, skip on 429/network for 60s, remember last working ----
-const rpcSkipUntil = new Map(); // url -> timestamp ms
+// Strict validators prevent shell injection in generated CLI commands.
+const SAFE_ACCOUNT_RE = /^[a-z0-9._-]{2,64}$/;
+const SAFE_UINT_RE = /^(0|[1-9]\d*)$/;
+const SAFE_ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
+const SHELL_META_RE = /['"`$;|&<>()\\\r\n]/;
+
+function isSafeAccount(s) {
+  return typeof s === 'string' && SAFE_ACCOUNT_RE.test(s) && !s.includes('..') && !SHELL_META_RE.test(s);
+}
+
+function isSafeUint(s) {
+  return typeof s === 'string' && SAFE_UINT_RE.test(s);
+}
+
+function isSafeAddr(s) {
+  return typeof s === 'string' && SAFE_ADDR_RE.test(s);
+}
+
+function assertNoShellMeta(value, label) {
+  const s = String(value ?? '');
+  if (SHELL_META_RE.test(s)) {
+    throw new Error(`Rejected unsafe characters in ${label}`);
+  }
+  return s;
+}
+
+function parseLosslessJson(rawJson) {
+  const quoted = rawJson.replace(
+    /"(created_at|execute_after|updated_at|timestamp|timelock_delay_nanos|delay_nanos)"\s*:\s*(\d+)/g,
+    '"$1":"$2"',
+  );
+  return JSON.parse(quoted);
+}
+
+function nanosToIso(nanos) {
+  try {
+    const raw = BigInt(String(nanos));
+    return new Date(Number(raw / 1000000n)).toISOString();
+  } catch {
+    return String(nanos ?? '');
+  }
+}
+
+function formatCountdown(executeAfterNanos) {
+  try {
+    const targetMs = Number(BigInt(String(executeAfterNanos)) / 1000000n);
+    const diffSec = Math.floor((targetMs - Date.now()) / 1000);
+    if (diffSec <= 0) return 'ready (informational; verify on-chain)';
+    const hrs = Math.floor(diffSec / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    const secs = diffSec % 60;
+    return `${hrs}h ${mins}m ${secs}s remaining (informational)`;
+  } catch {
+    return 'unknown';
+  }
+}
+
+function proposalAgentId(action) {
+  if (!action || typeof action !== 'object') return null;
+  if (action.RegisterAgent) return action.RegisterAgent.agent_id;
+  if (action.AddDestination) return action.AddDestination.agent_id;
+  if (action.IncreaseLimits) return action.IncreaseLimits.agent_id;
+  if (action.ReactivateAgent) return action.ReactivateAgent.agent_id;
+  return null;
+}
+
+function staleReasonFor(proposal, gov, agentVersion) {
+  if (proposal.ownership_epoch !== gov.ownership_epoch) return 'ownership_epoch changed';
+  if (proposal.global_config_version !== gov.global_config_version) return 'global_config_version changed';
+  const agentTarget = proposalAgentId(proposal.action);
+  if (agentTarget && typeof agentVersion === 'number' && proposal.agent_policy_version !== agentVersion) {
+    return `agent_policy_version changed (queued ${proposal.agent_policy_version}, current ${agentVersion})`;
+  }
+  return null;
+}
+
+// ---- RPC client ----
+const rpcSkipUntil = new Map();
 let rpcLastGood = RPC_ENDPOINTS[0];
 let rpcId = 1;
 
@@ -229,12 +376,7 @@ async function rpcView(method, args) {
         cache: 'no-store',
         body: JSON.stringify(body),
       });
-      if (res.status === 429) {
-        rpcSkipUntil.set(url, Date.now() + 60000);
-        lastErr = new Error('RPC HTTP 429');
-        continue;
-      }
-      if (!res.ok) {
+      if (res.status === 429 || !res.ok) {
         rpcSkipUntil.set(url, Date.now() + 60000);
         lastErr = new Error(`RPC HTTP ${res.status}`);
         continue;
@@ -245,9 +387,8 @@ async function rpcView(method, args) {
         continue;
       }
       rpcLastGood = url;
-      const bytes = json.result.result;
-      const text = new TextDecoder().decode(new Uint8Array(bytes));
-      return JSON.parse(text);
+      const text = new TextDecoder().decode(new Uint8Array(json.result.result));
+      return parseLosslessJson(text);
     } catch (e) {
       rpcSkipUntil.set(url, Date.now() + 60000);
       lastErr = e;
@@ -257,7 +398,6 @@ async function rpcView(method, args) {
   throw lastErr || new Error('RPC request failed');
 }
 
-// ---- Owner panel commands (built from config, never executed from the page) ----
 function opEthToWei(eth) {
   const s = String(eth).trim();
   const m = /^(\d+)(?:\.(\d{0,18}))?$/.exec(s);
@@ -267,137 +407,354 @@ function opEthToWei(eth) {
   return whole * 10n ** 18n + BigInt(frac);
 }
 
-function opValidAddress(addr) {
-  return /^0x[0-9a-fA-F]{40}$/.test(addr);
-}
-
-function opPsCmd(method, jsonArgs) {
-  const json = JSON.stringify(jsonArgs);
-  return `Set-Content -Path args.json -Value '${json}'\nnear contract call-function as-transaction ${CONTRACT_ACCOUNT} ${method} file-args args.json prepaid-gas '100 TeraGas' attached-deposit '0 NEAR' sign-as ${OWNER_ACCOUNT} network-config testnet sign-with-keychain send`;
-}
-
-function opBashCmd(method, jsonArgs) {
-  return `near contract call-function as-transaction ${CONTRACT_ACCOUNT} ${method} json-args '${JSON.stringify(jsonArgs)}' prepaid-gas '100 TeraGas' attached-deposit '0 NEAR' sign-as ${OWNER_ACCOUNT} network-config testnet sign-with-keychain send`;
-}
-
-function opJsonFor(method, destination, perTxWei, dailyCapWei, paused) {
-  switch (method) {
-    case 'propose_add_destination':
-    case 'remove_destination':
-      return { agent_id: AGENT_ACCOUNT, destination: 'evm:' + destination };
-    case 'set_policy':
-    case 'propose_limit_increase':
-      return { agent_id: AGENT_ACCOUNT, per_tx_limit: String(perTxWei), daily_cap: String(dailyCapWei) };
-    case 'set_paused':
-      return { agent_id: AGENT_ACCOUNT, paused: paused };
+function opPsCmd(signer, method, jsonArgsString) {
+  assertNoShellMeta(CONTRACT_ACCOUNT, 'contract account');
+  assertNoShellMeta(signer, 'signer account');
+  assertNoShellMeta(method, 'method');
+  if (jsonArgsString.includes("'") || /[\r\n]/.test(jsonArgsString)) {
+    throw new Error(`Rejected unsafe characters in JSON args for ${method}`);
   }
+  return `Set-Content -Path args.json -Value '${jsonArgsString}'\nnear contract call-function as-transaction ${CONTRACT_ACCOUNT} ${method} file-args args.json prepaid-gas '100 TeraGas' attached-deposit '0 NEAR' sign-as ${signer} network-config ${NETWORK_ID} sign-with-keychain send`;
+}
+
+function opBashCmd(signer, method, jsonArgsString) {
+  assertNoShellMeta(CONTRACT_ACCOUNT, 'contract account');
+  assertNoShellMeta(signer, 'signer account');
+  assertNoShellMeta(method, 'method');
+  if (jsonArgsString.includes("'") || /[\r\n]/.test(jsonArgsString)) {
+    throw new Error(`Rejected unsafe characters in JSON args for ${method}`);
+  }
+  return `near contract call-function as-transaction ${CONTRACT_ACCOUNT} ${method} json-args '${jsonArgsString}' prepaid-gas '100 TeraGas' attached-deposit '0 NEAR' sign-as ${signer} network-config ${NETWORK_ID} sign-with-keychain send`;
 }
 
 let opCmds = [];
-function renderOpCommands(destination, perTxWei, dailyCapWei) {
+function buildCommandList() {
+  const agent = $('op-agent').value.trim();
+  const signer = $('op-signer').value.trim();
+  const destination = $('op-destination').value.trim();
+  const perTxRaw = $('op-per-tx').value.trim();
+  const dailyCapRaw = $('op-daily-cap').value.trim();
+  const proposalIdRaw = $('op-proposal-id').value.trim();
+  const pruneLimitRaw = $('op-prune-limit').value.trim();
+  const delayRaw = $('op-delay-nanos').value.trim();
+  const guardianRaw = $('op-guardian').value.trim();
+  const newOwnerRaw = $('op-new-owner').value.trim();
+  const mpcRaw = $('op-mpc').value.trim();
+
+  const errors = [];
+  const list = [];
+
+  if (!isSafeAccount(CONTRACT_ACCOUNT)) errors.push('CONFIG contract account is invalid.');
+  if (!isSafeAccount(signer)) errors.push('Signer account must be a valid NEAR account ID.');
+  if (!isSafeAccount(agent)) errors.push('Agent account must be a valid NEAR account ID.');
+
+  const destErrEl = $('op-dest-error');
+  if (destination !== '' && !isSafeAddr(destination)) {
+    destErrEl.textContent = 'Invalid address: must be 0x + 40 hex characters (no quotes or shell symbols).';
+    destErrEl.style.display = '';
+  } else {
+    destErrEl.style.display = 'none';
+  }
+
+  const perTxWei = perTxRaw !== '' ? opEthToWei(perTxRaw) : null;
+  const dailyCapWei = dailyCapRaw !== '' ? opEthToWei(dailyCapRaw) : null;
+  const limitsErrEl = $('op-limits-error');
+  let limitsOk = false;
+  if (perTxRaw !== '' || dailyCapRaw !== '') {
+    if (perTxWei === null || dailyCapWei === null) {
+      limitsErrEl.textContent = 'Invalid ETH amount (use decimals, e.g. 0.01).';
+      limitsErrEl.style.display = '';
+    } else if (perTxWei <= 0n) {
+      limitsErrEl.textContent = 'Per-tx limit must be greater than 0.';
+      limitsErrEl.style.display = '';
+    } else if (perTxWei > dailyCapWei) {
+      limitsErrEl.textContent = 'Per-tx limit must not exceed daily cap.';
+      limitsErrEl.style.display = '';
+    } else {
+      limitsErrEl.style.display = 'none';
+      limitsOk = true;
+    }
+  } else {
+    limitsErrEl.style.display = 'none';
+  }
+
+  const addCmd = (label, role, method, jsonArgsString) => {
+    list.push({
+      label,
+      role,
+      method,
+      args: jsonArgsString,
+      signer,
+      ps: opPsCmd(signer, method, jsonArgsString),
+      sh: opBashCmd(signer, method, jsonArgsString),
+    });
+  };
+
+  if (errors.length === 0) {
+    // Timelocked agent registration & limits
+    if (limitsOk) {
+      const limJson = JSON.stringify({ agent_id: agent, per_tx_limit: String(perTxWei), daily_cap: String(dailyCapWei) });
+      addCmd('Register new agent (timelocked)', 'owner', 'propose_register_agent', limJson);
+      addCmd('Propose limit increase (timelocked)', 'owner', 'propose_limit_increase', limJson);
+      addCmd('Reduce limits immediately (existing agent only)', 'owner', 'set_policy', limJson);
+    }
+
+    // Destination proposals & removal
+    if (isSafeAddr(destination)) {
+      const destJson = JSON.stringify({ agent_id: agent, destination: 'evm:' + destination.toLowerCase() });
+      addCmd('Propose allowlist destination (timelocked)', 'owner', 'propose_add_destination', destJson);
+      addCmd('Remove destination immediately', 'owner', 'remove_destination', destJson);
+    }
+
+    // Agent pause / resume / revoke / reactivate
+    addCmd('Pause agent (immediate)', 'owner or guardian', 'set_paused', JSON.stringify({ agent_id: agent, paused: true }));
+    addCmd('Resume agent', 'owner', 'set_paused', JSON.stringify({ agent_id: agent, paused: false }));
+    addCmd('Revoke agent immediately (keeps replay/audit history)', 'owner or guardian', 'revoke_agent', JSON.stringify({ agent_id: agent }));
+    addCmd('Propose agent reactivation (timelocked)', 'owner', 'propose_reactivate_agent', JSON.stringify({ agent_id: agent }));
+
+    // Proposal lifecycle
+    if (proposalIdRaw !== '') {
+      if (!isSafeUint(proposalIdRaw)) errors.push('Proposal ID must be a non-negative integer.');
+      else {
+        const pidArgs = `{"proposal_id":${proposalIdRaw}}`;
+        addCmd(`Execute proposal #${proposalIdRaw}`, 'owner', 'execute_proposal', pidArgs);
+        addCmd(`Cancel proposal #${proposalIdRaw}`, 'owner or guardian', 'cancel_proposal', pidArgs);
+      }
+    }
+
+    if (pruneLimitRaw !== '') {
+      if (!isSafeUint(pruneLimitRaw) || BigInt(pruneLimitRaw) < 1n || BigInt(pruneLimitRaw) > 32n) {
+        errors.push('Prune limit must be an integer between 1 and 32.');
+      } else {
+        addCmd('Prune invalidated proposals (permissionless maintenance)', 'anyone', 'prune_invalidated', `{"limit":${pruneLimitRaw}}`);
+      }
+    }
+
+    // Global emergency pause / resume
+    addCmd('Global emergency pause (immediate)', 'owner or guardian', 'emergency_pause_global', '{}');
+    addCmd('Lift global pause', 'owner', 'set_global_paused', '{"paused":false}');
+
+    // Timelock delay proposal
+    if (delayRaw !== '') {
+      if (!isSafeUint(delayRaw)) {
+        errors.push('Timelock delay must be a non-negative integer in nanoseconds.');
+      } else {
+        const d = BigInt(delayRaw);
+        if (d < MIN_TIMELOCK_NANOS || d > MAX_TIMELOCK_NANOS) {
+          errors.push(`Timelock delay must be between ${MIN_TIMELOCK_NANOS} (10m) and ${MAX_TIMELOCK_NANOS} (7d) nanos.`);
+        } else {
+          addCmd('Propose timelock delay change (timelocked)', 'owner', 'propose_timelock_delay', `{"delay_nanos":${d.toString()}}`);
+          if (isSafeAccount(mpcRaw)) {
+            const initArgs = `{"owner":${JSON.stringify(signer)},"mpc_account":${JSON.stringify(mpcRaw)},"initial_delay_nanos":${d.toString()}}`;
+            const wasm = 'contract/target/wasm32-unknown-unknown/release/agentfence.wasm';
+            list.push({
+              label: 'Atomic fresh deploy + init (explicit initial_delay_nanos)',
+              role: 'contract account',
+              method: 'new',
+              args: initArgs,
+              signer: CONTRACT_ACCOUNT,
+              ps: `Set-Content -Path init.json -Value '${initArgs}'\nnear contract deploy ${CONTRACT_ACCOUNT} use-file ${wasm} with-init-call new file-args init.json prepaid-gas '100 TeraGas' attached-deposit '0 NEAR' network-config ${NETWORK_ID} sign-with-keychain send`,
+              sh: `near contract deploy ${CONTRACT_ACCOUNT} use-file ${wasm} with-init-call new json-args '${initArgs}' prepaid-gas '100 TeraGas' attached-deposit '0 NEAR' network-config ${NETWORK_ID} sign-with-keychain send`,
+            });
+          } else {
+            errors.push('MPC account must be a valid NEAR account ID.');
+          }
+        }
+      }
+    }
+
+    // Guardian config
+    if (guardianRaw !== '') {
+      if (guardianRaw === 'null') {
+        addCmd('Clear guardian', 'owner', 'set_guardian', '{"guardian":null}');
+      } else if (!isSafeAccount(guardianRaw)) {
+        errors.push('Guardian must be a valid NEAR account ID or "null".');
+      } else {
+        addCmd('Set guardian', 'owner', 'set_guardian', JSON.stringify({ guardian: guardianRaw }));
+      }
+    }
+
+    // Two-step ownership transfer
+    if (newOwnerRaw !== '') {
+      if (!isSafeAccount(newOwnerRaw)) {
+        errors.push('Proposed new owner must be a valid NEAR account ID.');
+      } else {
+        addCmd('Propose ownership transfer (step 1 of 2; not multisig)', 'owner', 'propose_owner', JSON.stringify({ new_owner: newOwnerRaw }));
+      }
+    }
+    addCmd('Cancel pending ownership transfer', 'owner', 'cancel_ownership_transfer', '{}');
+    addCmd('Accept ownership transfer (step 2 of 2; run as pending owner)', 'pending_owner', 'accept_ownership', '{}');
+  }
+
+  return { errors, list };
+}
+
+function renderOp() {
+  const signer = $('op-signer').value.trim();
+  $('op-target-meta').innerHTML =
+    `<strong>Network:</strong> <code>${esc(NETWORK_ID)}</code> &middot; ` +
+    `<strong>Contract:</strong> <code>${esc(CONTRACT_ACCOUNT || '(unset)')}</code> &middot; ` +
+    `<strong>Signer:</strong> <code>${esc(signer || '(unset)')}</code>`;
+
+  const { errors, list } = buildCommandList();
+  const errBox = $('op-gov-error');
+  if (errors.length) {
+    errBox.innerHTML = errors.map((e) => esc(e)).join('<br>');
+    errBox.style.display = '';
+  } else {
+    errBox.style.display = 'none';
+  }
+
+  opCmds = list;
   const container = $('op-cmds-container');
-  const base = [
-    { label: 'Propose address (timelocked) \u2192 propose_add_destination', method: 'propose_add_destination' },
-    { label: 'Remove address (immediate) \u2192 remove_destination', method: 'remove_destination' },
-    { label: 'Set initial / reduce limits \u2192 set_policy', method: 'set_policy' },
-    { label: 'Propose limit increase (timelocked) \u2192 propose_limit_increase', method: 'propose_limit_increase' },
-    { label: 'Pause agent \u2192 set_paused true', method: 'set_paused', paused: true },
-    { label: 'Resume agent (owner only) \u2192 set_paused false', method: 'set_paused', paused: false },
-  ];
-  opCmds = base.map((c) => {
-    const json = opJsonFor(c.method, destination, perTxWei, dailyCapWei, c.paused);
-    return { label: c.label, ps: opPsCmd(c.method, json), sh: opBashCmd(c.method, json) };
-  });
   container.innerHTML = opCmds.map((c, i) => `
     <div class="op-cmd">
-      <div class="copyrow"><strong>${esc(c.label)}</strong><button class="btn btn-outline" data-i="${i}" data-form="ps">Copy PS</button><button class="btn btn-outline" data-i="${i}" data-form="sh">Copy Bash</button></div>
+      <div class="copyrow">
+        <strong>${esc(c.label)}</strong>
+        <span class="badge">${esc(c.role)}</span>
+        <button type="button" class="btn btn-outline" data-i="${i}" data-form="ps">Copy PS</button>
+        <button type="button" class="btn btn-outline" data-i="${i}" data-form="sh">Copy Bash</button>
+      </div>
+      <div class="muted" style="font-size:0.78rem;margin-top:4px;">
+        Method: <code>${esc(c.method)}</code> &middot; Signer: <code>${esc(c.signer)}</code> &middot; Args: <code>${esc(c.args)}</code>
+      </div>
       <pre class="ps"><span class="op-label">PowerShell:</span>${esc(c.ps)}</pre>
       <pre class="sh"><span class="op-label">Bash:</span>${esc(c.sh)}</pre>
     </div>
   `).join('');
+
   container.querySelectorAll('button').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const i = Number(btn.dataset.i);
       const cmd = btn.dataset.form === 'ps' ? opCmds[i].ps : opCmds[i].sh;
-      try { await navigator.clipboard.writeText(cmd); btn.textContent = 'Copied'; }
-      catch {
-        const ta = document.createElement('textarea'); ta.value = cmd; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); btn.textContent = 'Copied';
+      try {
+        await navigator.clipboard.writeText(cmd);
+        btn.textContent = 'Copied';
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = cmd;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        btn.textContent = 'Copied';
       }
-      setTimeout(() => (btn.textContent = btn.dataset.form === 'ps' ? 'Copy PS' : 'Copy Bash'), 1500);
+      setTimeout(() => { btn.textContent = btn.dataset.form === 'ps' ? 'Copy PS' : 'Copy Bash'; }, 1500);
     });
   });
-}
-
-function renderOp() {
-  const destination = $('op-destination').value.trim();
-  const perTxRaw = $('op-per-tx').value.trim();
-  const dailyCapRaw = $('op-daily-cap').value.trim();
-  const errEl = $('op-limits-error');
-  const destErrEl = $('op-dest-error');
-  if (destination !== '') destErrEl.style.display = opValidAddress(destination) ? 'none' : '';
-  else destErrEl.style.display = 'none';
-  const perTxWei = perTxRaw !== '' ? opEthToWei(perTxRaw) : null;
-  const dailyCapWei = dailyCapRaw !== '' ? opEthToWei(dailyCapRaw) : null;
-  if (perTxRaw !== '' || dailyCapRaw !== '') {
-    if (perTxWei === null || dailyCapWei === null) { errEl.textContent = 'Invalid ETH amount (use decimals, e.g. 0.01).'; errEl.style.display = ''; }
-    else if (perTxWei <= 0n) { errEl.textContent = 'Per-tx limit must be greater than 0.'; errEl.style.display = ''; }
-    else if (perTxWei > dailyCapWei) { errEl.textContent = 'Per-tx limit must not exceed daily cap.'; errEl.style.display = ''; }
-    else { errEl.style.display = 'none'; }
-  } else { errEl.style.display = 'none'; }
-  const show = destination !== '' && opValidAddress(destination) && perTxWei !== null && dailyCapWei !== null && perTxWei > 0n && perTxWei <= dailyCapWei;
-  if (show) renderOpCommands(destination, perTxWei, dailyCapWei);
-  else $('op-cmds-container').innerHTML = '';
 }
 
 // ---- Read-only governance status ----
 async function loadGovernanceStatus() {
   const statusEl = $('gov-status');
+  const rateEl = $('gov-rate');
   const propsEl = $('gov-proposals');
+  const activeAgent = $('op-agent').value.trim() || AGENT_ACCOUNT;
   if (!statusEl || !propsEl) return;
   try {
-    const [gov, revoked, proposals] = await Promise.all([
+    const [gov, revoked, agentVer, rateWin, proposals] = await Promise.all([
       rpcView('get_governance_status', {}),
-      rpcView('is_agent_revoked', { agent_id: AGENT_ACCOUNT }),
+      rpcView('is_agent_revoked', { agent_id: activeAgent }),
+      rpcView('get_agent_policy_version', { agent_id: activeAgent }),
+      rpcView('get_rate_window', { agent_id: activeAgent }),
       rpcView('get_pending_proposals', { from_id: 0, limit: 32 }),
     ]);
-    const delaySec = Math.round(Number(gov.timelock_delay_nanos || 0) / 1e9);
-    statusEl.innerHTML = [
-      `<div><strong>Owner:</strong> <code>${esc(gov.owner)}</code></div>`,
-      `<div><strong>Pending owner:</strong> ${gov.pending_owner ? `<code>${esc(gov.pending_owner)}</code>` : '<span class="muted">none</span>'}</div>`,
-      `<div><strong>Guardian (pause-only):</strong> ${gov.guardian ? `<code>${esc(gov.guardian)}</code>` : '<span class="muted">none</span>'}</div>`,
-      `<div><strong>Global pause:</strong> ${gov.global_paused ? '<span class="badge blocked">PAUSED</span>' : '<span class="badge allowed">ACTIVE</span>'}</div>`,
-      `<div><strong>Agent revocation:</strong> ${revoked === true ? '<span class="badge blocked">REVOKED</span>' : '<span class="badge allowed">NOT REVOKED</span>'}</div>`,
-      `<div><strong>Timelock delay:</strong> ${esc(delaySec)}s &middot; <strong>Epoch:</strong> ${esc(gov.ownership_epoch)}</div>`,
-    ].join('');
+
+    const delaySec = Number(BigInt(String(gov.timelock_delay_nanos || '0')) / 1000000000n);
+    statusEl.innerHTML = `<div class="op-grid">
+      <div class="op-kv"><strong>Owner</strong><code>${esc(gov.owner)}</code></div>
+      <div class="op-kv"><strong>Pending owner</strong>${gov.pending_owner ? `<code>${esc(gov.pending_owner)}</code>` : '<span class="muted">none</span>'}</div>
+      <div class="op-kv"><strong>Guardian (4 mutations only)</strong>${gov.guardian ? `<code>${esc(gov.guardian)}</code>` : '<span class="muted">none</span>'}</div>
+      <div class="op-kv"><strong>Global pause</strong>${gov.global_paused ? '<span class="badge blocked">PAUSED</span>' : '<span class="badge allowed">ACTIVE</span>'}</div>
+      <div class="op-kv"><strong>Agent revoked</strong>${revoked === true ? '<span class="badge blocked">REVOKED</span>' : '<span class="badge allowed">ACTIVE</span>'}</div>
+      <div class="op-kv"><strong>Timelock delay</strong>${esc(delaySec)}s (<code>${esc(gov.timelock_delay_nanos)}</code> ns)</div>
+      <div class="op-kv"><strong>Versions / Epoch</strong>epoch <code>${esc(gov.ownership_epoch)}</code> &middot; global <code>${esc(gov.global_config_version)}</code> &middot; agent <code>${esc(agentVer)}</code></div>
+      <div class="op-kv"><strong>Proposal capacity</strong>retained <code>${esc(gov.retained_proposal_count)}/${esc(gov.max_retained_proposals)}</code> &middot; agent-scoped <code>${esc(gov.agent_retained_proposal_count)}/${esc(gov.max_agent_retained_proposals)}</code> &middot; per-agent cap <code>${esc(gov.max_pending_proposals_per_agent)}</code></div>
+      <div class="op-kv"><strong>Revoked agents</strong><code>${esc(gov.revoked_agents_count)}</code></div>
+    </div>`;
+
+    if (rateWin && typeof rateWin === 'object') {
+      rateEl.style.display = '';
+      rateEl.innerHTML = `<strong>Rate window for <code>${esc(activeAgent)}</code>:</strong> minute <code>${esc(rateWin.request_count)}</code> requests (blocked audits: <code>${esc(rateWin.blocked_audit_count)}</code>) &middot; UTC day <code>${esc(rateWin.day_index)}</code>: <code>${esc(rateWin.daily_request_count)}</code> requests`;
+    } else {
+      rateEl.style.display = 'none';
+    }
+
     const list = Array.isArray(proposals) ? proposals : [];
     if (!list.length) {
-      propsEl.textContent = 'Pending governance proposals: none.';
-    } else {
-      propsEl.innerHTML = '<strong>Pending governance proposals:</strong><ul>' + list.map((p) => {
-        const execTime = new Date(Number(p.execute_after) / 1e6).toLocaleString();
-        return `<li>#${esc(p.id)} <code>${esc(JSON.stringify(p.action))}</code> &mdash; execute after ${esc(execTime)}</li>`;
-      }).join('') + '</ul>';
+      propsEl.textContent = 'No pending governance proposals.';
+      return;
     }
+
+    const agentVers = new Map([[activeAgent, agentVer]]);
+    for (const p of list) {
+      const target = proposalAgentId(p.action);
+      if (target && !agentVers.has(target)) {
+        try {
+          agentVers.set(target, await rpcView('get_agent_policy_version', { agent_id: target }));
+        } catch {
+          agentVers.set(target, undefined);
+        }
+      }
+    }
+
+    const rows = list.map((p) => {
+      const target = proposalAgentId(p.action);
+      const stale = staleReasonFor(p, gov, target ? agentVers.get(target) : undefined);
+      const badge = stale
+        ? `<span class="badge blocked">STALE</span><div class="muted" style="font-size:0.75rem;">${esc(stale)}</div>`
+        : '<span class="badge allowed">PENDING</span>';
+      return `<tr>
+        <td><code>#${esc(p.id)}</code></td>
+        <td><code>${esc(JSON.stringify(p.action))}</code></td>
+        <td>${badge}</td>
+        <td>epoch <code>${esc(p.ownership_epoch)}</code><br>global <code>${esc(p.global_config_version)}</code><br>agent <code>${esc(p.agent_policy_version ?? 'n/a')}</code></td>
+        <td><code>${esc(nanosToIso(p.execute_after))}</code><br><span class="muted">${esc(formatCountdown(p.execute_after))}</span></td>
+      </tr>`;
+    }).join('');
+
+    propsEl.innerHTML = `<div class="prop-table-wrap"><table class="prop-table">
+      <thead><tr><th>ID</th><th>Action</th><th>Status</th><th>Versions</th><th>Execute after (informational)</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
   } catch (e) {
-    statusEl.innerHTML = `<span class="muted">Governance status unavailable (expected on V1 deployments): ${esc(e.message)}</span>`;
+    statusEl.innerHTML = `<span class="muted">Governance status unavailable: ${esc(e.message)}</span>`;
+    rateEl.style.display = 'none';
     propsEl.textContent = '';
   }
 }
 
-// ---- Owner panel initialization ----
+// ---- Initialization ----
 try {
-  loadGovernanceStatus();
   $('op-agent').value = AGENT_ACCOUNT;
-  ['op-destination', 'op-per-tx', 'op-daily-cap'].forEach((id) => $(id).addEventListener('input', renderOp));
+  $('op-signer').value = OWNER_ACCOUNT;
+  $('op-delay-nanos').value = String(DEFAULT_TIMELOCK_NANOS);
+  renderOp();
+  loadGovernanceStatus();
+  $('gov-refresh').addEventListener('click', loadGovernanceStatus);
+  [
+    'op-agent', 'op-signer', 'op-destination', 'op-per-tx', 'op-daily-cap',
+    'op-proposal-id', 'op-prune-limit', 'op-delay-nanos', 'op-guardian',
+    'op-new-owner', 'op-mpc',
+  ].forEach((id) => $(id).addEventListener('input', renderOp));
   $('op-check').addEventListener('click', async () => {
     const destination = $('op-destination').value.trim();
+    const agent = $('op-agent').value.trim();
     const errEl = $('op-dest-error');
     const resultEl = $('op-check-result');
-    if (!opValidAddress(destination)) { errEl.style.display = ''; resultEl.textContent = ''; return; }
+    if (!isSafeAddr(destination) || !isSafeAccount(agent)) {
+      errEl.textContent = 'Enter a valid 0x address and valid agent account ID.';
+      errEl.style.display = '';
+      resultEl.textContent = '';
+      return;
+    }
     errEl.style.display = 'none';
     resultEl.textContent = 'checking…';
     try {
-      const allowed = await rpcView('is_destination_allowed', { agent_id: AGENT_ACCOUNT, destination: 'evm:' + destination });
+      const allowed = await rpcView('is_destination_allowed', {
+        agent_id: agent,
+        destination: 'evm:' + destination.toLowerCase(),
+      });
       if (allowed === true) resultEl.innerHTML = '<span class="badge allowed">Approved</span>';
       else resultEl.innerHTML = '<span style="color:var(--muted)">Not approved</span>';
     } catch (e) {

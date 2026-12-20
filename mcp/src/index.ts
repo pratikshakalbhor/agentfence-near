@@ -1,7 +1,12 @@
 // agentfence MCP server (standard stdio MCP server).
 //
 // Authentication/config is env-only; server logs go to stderr (stdout is
-// the MCP protocol channel). No key material is ever logged.
+// the MCP protocol channel). No key material, signature scalars, or raw
+// signed Ethereum tx payloads are ever returned or logged.
+//
+// Stage B2 least-privilege surface: EXACTLY 6 tools:
+//   pay, get_policy, get_spent_today, get_audit_log, get_address, get_request
+// No owner or guardian governance tools are exposed to autonomous agents.
 import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
@@ -59,6 +64,15 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
 
 export const MAX_AMOUNT_WEI_EXPONENT = 38; // bigint-safe cap for range checks
 
+export const EXPECTED_MCP_TOOLS = [
+  'pay',
+  'get_policy',
+  'get_spent_today',
+  'get_audit_log',
+  'get_address',
+  'get_request',
+] as const;
+
 export function makeFence(config: Config): AgentFence {
   return new AgentFence({
     network: 'testnet',
@@ -72,13 +86,6 @@ export function makeFence(config: Config): AgentFence {
 
 function textResult(value: unknown) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
-}
-
-function errorResult(message: string) {
-  return {
-    content: [{ type: 'text' as const, text: message }],
-    isError: true,
-  };
 }
 
 const weiString = z
@@ -137,6 +144,7 @@ export function registerTools(
         clientRequestId: client_request_id,
         broadcast: allowBroadcast,
       });
+      // Never return signedTx, signature scalars, or private key material.
       return textResult({
         decision: result.decision,
         clientRequestId: result.clientRequestId,
@@ -154,17 +162,38 @@ export function registerTools(
     'get_request',
     {
       description:
-        `${POLICY_NOTE} Inspect a request record. Any broadcast_status value is an UNVERIFIED off-chain observation (observation_verified is always false), not proven Ethereum settlement.`,
+        `${POLICY_NOTE} Inspect a request record. Signing status (Signing, Signed, SigningAmbiguous) is separate from broadcast status (NotBroadcast, BroadcastPending, Confirmed, Unknown). Any broadcast_status is an UNVERIFIED off-chain observation (observation_verified is always false), not proven Ethereum settlement.`,
       inputSchema: z.object({ request_id: z.number().int().min(0) }),
     },
     async ({ request_id }) => {
       const record = await fence.getRequest(request_id);
       if (!record) return textResult(null);
       const obs = formatBroadcastObservation(record);
+      // Explicitly omit unsigned_tx and any signature fields from MCP output.
       return textResult({
-        ...record,
+        id: record.id,
+        client_request_id: record.client_request_id,
+        agent_id: record.agent_id,
+        destination: record.destination,
+        amount: record.amount,
+        max_fee: record.max_fee,
+        reserved: record.reserved,
+        evm_nonce: record.evm_nonce,
+        signing_status: record.status,
+        status: record.status,
+        broadcast_status: obs.status,
         observation_verified: false,
         broadcast_label: obs.label,
+        observed_tx_hash: record.observed_tx_hash,
+        observed_by: record.observed_by,
+        reason: record.reason,
+        day_index: record.day_index,
+        refunded: record.refunded,
+        mpc_deposit_encumbered: record.mpc_deposit_encumbered,
+        audit_id: record.audit_id,
+        payload_hash: record.payload_hash,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
       });
     },
   );
@@ -197,35 +226,6 @@ export function registerTools(
     async ({ limit }) => {
       const entries = await fence.getAuditLog({ from: 0, limit: limit ?? 50 });
       return textResult(entries);
-    },
-  );
-
-  server.registerTool(
-    'get_governance_status',
-    {
-      description:
-        `${POLICY_NOTE} Read-only governance status (owner, pending owner, guardian, global pause, agent revocation, pending timelocked proposals). No admin or mutation privileges are exposed to the agent.`,
-    },
-    async () => {
-      const [status, agentRevoked, pendingProposals] = await Promise.all([
-        fence.getGovernanceStatus(),
-        fence.isAgentRevoked(),
-        fence.getPendingProposals({ from: 0, limit: 32 }),
-      ]);
-      return textResult({
-        owner: status.owner,
-        pending_owner: status.pending_owner,
-        guardian: status.guardian,
-        global_paused: status.global_paused,
-        timelock_delay_seconds: Math.round(status.timelock_delay_nanos / 1e9),
-        ownership_epoch: status.ownership_epoch,
-        agent_revoked: agentRevoked,
-        pending_proposals: pendingProposals.map((p) => ({
-          id: p.id,
-          action: p.action,
-          execute_after_iso: new Date(p.execute_after / 1e6).toISOString(),
-        })),
-      });
     },
   );
 

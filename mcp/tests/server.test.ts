@@ -1,6 +1,6 @@
 // Offline unit tests: the SDK is mocked, no network.
 import { describe, it, expect, vi } from 'vitest';
-import { loadConfig, registerTools } from '../src/index.js';
+import { EXPECTED_MCP_TOOLS, loadConfig, registerTools } from '../src/index.js';
 
 function fakeFence(result: Record<string, unknown>) {
   return {
@@ -19,28 +19,28 @@ function fakeFence(result: Record<string, unknown>) {
     getRequest: vi.fn(async () => ({
       id: 0,
       client_request_id: 'mcp-req-0',
+      agent_id: 'agent.testnet',
+      destination: 'evm:0x1111111111111111111111111111111111111111',
+      amount: '1000',
+      max_fee: '500',
+      reserved: '1500',
+      evm_nonce: 0,
       status: 'Signed',
       broadcast_status: 'Confirmed',
+      observed_tx_hash: '0xabc',
+      observed_by: 'agent.testnet',
       observation_verified: false,
+      reason: null,
+      day_index: 100,
+      refunded: false,
+      mpc_deposit_encumbered: false,
+      audit_id: 0,
+      payload_hash: 'deadbeef',
+      unsigned_tx: '0x02f800SECRET_RAW_PAYLOAD',
+      signature: { s: { scalar: 'SECRET_SCALAR' } },
+      created_at: '1000000000',
+      updated_at: '2000000000',
     })),
-    getGovernanceStatus: vi.fn(async () => ({
-      owner: 'owner.testnet',
-      pending_owner: null,
-      guardian: 'guardian.testnet',
-      global_paused: false,
-      timelock_delay_nanos: 3_600_000_000_000,
-      ownership_epoch: 0,
-      pending_proposal_count: 1,
-      revoked_agents_count: 0,
-    })),
-    isAgentRevoked: vi.fn(async () => false),
-    getPendingProposals: vi.fn(async () => [
-      {
-        id: 0,
-        action: { ReactivateAgent: { agent_id: 'agent.testnet' } },
-        execute_after: 3_600_000_000_000,
-      },
-    ]),
     deriveAddress: vi.fn(async () => ({
       address: '0x44c8f698d9C2711925Af1Df0b9BB3d4b62E8ea57',
       publicKey: '04abc',
@@ -48,12 +48,16 @@ function fakeFence(result: Record<string, unknown>) {
   };
 }
 
-function fakeServer(): { tools: Map<string, any>; registerTool: any } {
+function fakeServer(): { tools: Map<string, any>; names: string[]; registerTool: any } {
   const tools = new Map<string, any>();
+  const names: string[] = [];
   return {
     tools,
-    registerTool: (name: string, def: unknown, handler: unknown) =>
-      tools.set(name, { ...((def ?? {}) as object), handler }),
+    names,
+    registerTool: (name: string, def: unknown, handler: unknown) => {
+      names.push(name);
+      tools.set(name, { ...((def ?? {}) as object), handler });
+    },
   };
 }
 
@@ -62,6 +66,50 @@ function getPay(server: ReturnType<typeof fakeServer>) {
 }
 
 describe('agentfence-mcp tools', () => {
+  it('registers the exact approved 6-tool set with no duplicates or governance/admin tools', () => {
+    const fence = fakeFence({});
+    const server = fakeServer();
+    registerTools(server as never, { allowBroadcast: false, fence: fence as never });
+
+    // No duplicate registrations
+    expect(server.names).toHaveLength(6);
+    expect(new Set(server.names).size).toBe(6);
+
+    // Exact set equality
+    const actualSorted = [...server.names].sort();
+    const expectedSorted = [...EXPECTED_MCP_TOOLS].sort();
+    expect(actualSorted).toEqual(expectedSorted);
+    expect(expectedSorted).toEqual([
+      'get_address',
+      'get_audit_log',
+      'get_policy',
+      'get_request',
+      'get_spent_today',
+      'pay',
+    ]);
+
+    // Explicitly verify governance/admin tools are NOT exposed
+    for (const forbidden of [
+      'get_governance_status',
+      'set_policy',
+      'propose_register_agent',
+      'propose_add_destination',
+      'propose_limit_increase',
+      'propose_timelock_delay',
+      'execute_proposal',
+      'cancel_proposal',
+      'prune_invalidated',
+      'set_guardian',
+      'revoke_agent',
+      'propose_owner',
+      'accept_ownership',
+      'set_global_paused',
+      'emergency_pause_global',
+    ]) {
+      expect(server.tools.has(forbidden)).toBe(false);
+    }
+  });
+
   it('Blocked is returned as a normal result (not an MCP error)', async () => {
     const fence = fakeFence({});
     const server = fakeServer();
@@ -104,41 +152,57 @@ describe('agentfence-mcp tools', () => {
     ).toThrowError();
   });
 
-  it('get_request labels Confirmed broadcast observations as unverified', async () => {
+  it('get_request separates signing and broadcast state, labels Confirmed unverified, and redacts raw payloads/signatures', async () => {
     const fence = fakeFence({});
     const server = fakeServer();
     registerTools(server as never, { allowBroadcast: false, fence: fence as never });
     const getRequest = server.tools.get('get_request') as any;
     const out = await getRequest.handler({ request_id: 0 });
     const parsed = JSON.parse(out.content[0].text);
+    expect(parsed.signing_status).toBe('Signed');
+    expect(parsed.broadcast_status).toBe('Confirmed');
     expect(parsed.observation_verified).toBe(false);
     expect(parsed.broadcast_label).toContain('UNVERIFIED');
+    expect(parsed.unsigned_tx).toBeUndefined();
+    expect(parsed.signature).toBeUndefined();
+    expect(out.content[0].text).not.toContain('SECRET_RAW_PAYLOAD');
+    expect(out.content[0].text).not.toContain('SECRET_SCALAR');
   });
 
-  it('exposes read-only governance status without any admin mutation tools', async () => {
+  it('get_request handles SigningAmbiguous + NotBroadcast distinctly', async () => {
     const fence = fakeFence({});
+    fence.getRequest.mockResolvedValueOnce({
+      id: 7,
+      client_request_id: 'mcp-ambig-7',
+      agent_id: 'agent.testnet',
+      destination: 'evm:0x1111111111111111111111111111111111111111',
+      amount: '1000',
+      max_fee: '500',
+      reserved: '1500',
+      evm_nonce: 2,
+      status: 'SigningAmbiguous',
+      broadcast_status: 'NotBroadcast',
+      observed_tx_hash: null,
+      observed_by: null,
+      observation_verified: false,
+      reason: 'MPC outcome ambiguous',
+      day_index: 100,
+      refunded: false,
+      mpc_deposit_encumbered: true,
+      audit_id: 7,
+      payload_hash: 'deadbeef',
+      unsigned_tx: null,
+      created_at: '1000000000',
+      updated_at: '2000000000',
+    } as never);
     const server = fakeServer();
     registerTools(server as never, { allowBroadcast: false, fence: fence as never });
-    const govTool = server.tools.get('get_governance_status') as any;
-    expect(govTool).toBeDefined();
-    const out = await govTool.handler({});
+    const out = await (server.tools.get('get_request') as any).handler({ request_id: 7 });
     const parsed = JSON.parse(out.content[0].text);
-    expect(parsed.owner).toBe('owner.testnet');
-    expect(parsed.guardian).toBe('guardian.testnet');
-    expect(parsed.agent_revoked).toBe(false);
-    expect(parsed.pending_proposals).toHaveLength(1);
-    for (const forbidden of [
-      'set_policy',
-      'propose_add_destination',
-      'execute_proposal',
-      'set_guardian',
-      'revoke_agent',
-      'propose_owner',
-      'accept_ownership',
-      'set_global_paused',
-    ]) {
-      expect(server.tools.has(forbidden)).toBe(false);
-    }
+    expect(parsed.signing_status).toBe('SigningAmbiguous');
+    expect(parsed.broadcast_status).toBe('NotBroadcast');
+    expect(parsed.mpc_deposit_encumbered).toBe(true);
+    expect(parsed.observation_verified).toBe(false);
   });
 
   it('non-numeric amount is rejected by schema validation (not the SDK)', async () => {
@@ -170,11 +234,11 @@ describe('agentfence-mcp tools', () => {
     expect(fence.pay).not.toHaveBeenCalled();
   });
 
-  it('broadcast is refused without --allow-broadcast', async () => {
+  it('broadcast is refused without --allow-broadcast and signedTx is never returned', async () => {
     const fence = fakeFence({
       decision: 'Allowed',
       payloadHash: 'abc',
-      signedTx: '0x02',
+      signedTx: '0x02SECRET_SIGNED_TX',
     });
     const server = fakeServer();
     registerTools(server as never, { allowBroadcast: false, fence: fence as never });
@@ -188,6 +252,8 @@ describe('agentfence-mcp tools', () => {
     expect(fence.pay).toHaveBeenCalled();
     const parsed = JSON.parse(out.content[0].text);
     expect(parsed.txHash).toBeUndefined();
+    expect(parsed.signedTx).toBeUndefined();
+    expect(out.content[0].text).not.toContain('SECRET_SIGNED_TX');
   });
 });
 

@@ -23,8 +23,56 @@ export const MAX_FEE_WEI = 5_000_000_000_000_000n;
 export const GAS_LIMIT = 21000n;
 export const MIN_MAX_FEE_PER_GAS = 1_000_000_000n; // 1 gwei
 export const MIN_MAX_PRIORITY_FEE_PER_GAS = 100_000_000n; // 0.1 gwei
+export const MIN_TIMELOCK_DELAY_NANOS = 600_000_000_000n; // 10 minutes
+export const DEFAULT_TIMELOCK_DELAY_NANOS = 3_600_000_000_000n; // 1 hour
+export const MAX_TIMELOCK_DELAY_NANOS = 604_800_000_000_000n; // 7 days
 export const SEPOLIA_RPC_DEFAULT = 'https://ethereum-sepolia-rpc.publicnode.com';
 export const NEAR_RPC_DEFAULT = 'https://test.rpc.fastnear.com';
+
+const LOSSLESS_UINT_FIELDS = new Set([
+  'created_at',
+  'execute_after',
+  'updated_at',
+  'timestamp',
+  'timelock_delay_nanos',
+  'delay_nanos',
+]);
+
+/**
+ * Parse JSON while preserving large integer fields (nanosecond timestamps,
+ * delays) as exact decimal strings so JS IEEE-754 `Number` never rounds them.
+ */
+export function parseLosslessJson<T = unknown>(rawJson: string): T {
+  const quoted = rawJson.replace(
+    /"([a-z_]+)"\s*:\s*(\d+)/g,
+    (match, key: string, digits: string) =>
+      LOSSLESS_UINT_FIELDS.has(key) ? `"${key}":"${digits}"` : match,
+  );
+  return JSON.parse(quoted) as T;
+}
+
+/** Validate a non-negative integer without silent JS Number precision loss. */
+export function toUintBigInt(value: bigint | string | number, fieldName: string): bigint {
+  if (typeof value === 'bigint') {
+    if (value < 0n) {
+      throw new AgentFenceError('CONFIG', `${fieldName} must be non-negative`);
+    }
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || !Number.isSafeInteger(value) || value < 0) {
+      throw new AgentFenceError(
+        'CONFIG',
+        `${fieldName} must be a safe non-negative integer (use string or bigint for large values)`,
+      );
+    }
+    return BigInt(value);
+  }
+  if (typeof value === 'string' && /^(0|[1-9]\d*)$/.test(value)) {
+    return BigInt(value);
+  }
+  throw new AgentFenceError('CONFIG', `${fieldName} must be a non-negative integer string or bigint`);
+}
 
 export type AgentFenceErrorCode =
   | 'CONFIG'
@@ -84,11 +132,20 @@ export interface RequestRecord {
   reason: string | null;
   day_index: number;
   refunded: boolean;
+  mpc_deposit_encumbered: boolean;
   audit_id: number;
   payload_hash: string | null;
   unsigned_tx: string | null;
-  created_at: number;
-  updated_at: number;
+  created_at: string | number;
+  updated_at: string | number;
+}
+
+export interface RateWindow {
+  window_index: number;
+  request_count: number;
+  blocked_audit_count: number;
+  day_index: number;
+  daily_request_count: number;
 }
 
 export interface BroadcastObservationLabel {
@@ -100,9 +157,11 @@ export interface BroadcastObservationLabel {
 export type ProposalStatus = 'Pending' | 'Executed' | 'Cancelled';
 
 export type GovernanceAction =
+  | { RegisterAgent: { agent_id: string; per_tx_limit: string; daily_cap: string } }
   | { AddDestination: { agent_id: string; destination: string } }
   | { IncreaseLimits: { agent_id: string; per_tx_limit: string; daily_cap: string } }
-  | { ReactivateAgent: { agent_id: string } };
+  | { ReactivateAgent: { agent_id: string } }
+  | { SetTimelockDelay: { delay_nanos: string | number } };
 
 export interface GovernanceProposal {
   id: number;
@@ -110,11 +169,10 @@ export interface GovernanceProposal {
   status: ProposalStatus;
   proposer: string;
   ownership_epoch: number;
-  agent_policy_version: number;
-  created_at: number;
-  execute_after: number;
-  resolved_at: number | null;
-  resolution_reason: string | null;
+  agent_policy_version: number | null;
+  global_config_version: number;
+  created_at: string | number;
+  execute_after: string | number;
 }
 
 export interface GovernanceStatus {
@@ -122,10 +180,401 @@ export interface GovernanceStatus {
   pending_owner: string | null;
   guardian: string | null;
   global_paused: boolean;
-  timelock_delay_nanos: number;
+  timelock_delay_nanos: string | number;
   ownership_epoch: number;
+  global_config_version: number;
   pending_proposal_count: number;
+  retained_proposal_count: number;
+  agent_retained_proposal_count: number;
+  max_retained_proposals: number;
+  max_agent_retained_proposals: number;
+  max_pending_proposals_per_agent: number;
   revoked_agents_count: number;
+}
+
+export interface GovernanceCallSpec {
+  method: string;
+  /** Exact JSON string with lossless numeric encoding for u64 fields (like delays). */
+  argsJson: string;
+  gas: string;
+  deposit: string;
+}
+
+const NEAR_ACCOUNT_ID_RE = /^[a-z0-9._-]{2,64}$/;
+
+export function validateNearAccountId(accountId: string, fieldName = 'account_id'): string {
+  if (typeof accountId !== 'string' || !NEAR_ACCOUNT_ID_RE.test(accountId) || accountId.includes('..')) {
+    throw new AgentFenceError('CONFIG', `invalid NEAR ${fieldName}: ${JSON.stringify(accountId)}`);
+  }
+  return accountId;
+}
+
+/** Validate a timelock delay in nanoseconds ([10 minutes, 7 days]). */
+export function validateTimelockDelayNanos(delay: bigint | string | number): bigint {
+  const value = toUintBigInt(delay, 'delay_nanos');
+  if (value < MIN_TIMELOCK_DELAY_NANOS || value > MAX_TIMELOCK_DELAY_NANOS) {
+    throw new AgentFenceError(
+      'CONFIG',
+      `timelock delay ${value} must be within [${MIN_TIMELOCK_DELAY_NANOS}, ${MAX_TIMELOCK_DELAY_NANOS}] nanos`,
+    );
+  }
+  return value;
+}
+
+/** Check whether a retained proposal is stale against live governance/policy versions. */
+export function isProposalStale(
+  proposal: GovernanceProposal,
+  status: Pick<GovernanceStatus, 'ownership_epoch' | 'global_config_version'>,
+  currentAgentPolicyVersion?: number,
+): string | null {
+  if (proposal.ownership_epoch !== status.ownership_epoch) {
+    return 'ownership_epoch_changed';
+  }
+  if (proposal.global_config_version !== status.global_config_version) {
+    return 'global_config_version_changed';
+  }
+  const hasAgentTarget =
+    'RegisterAgent' in proposal.action ||
+    'AddDestination' in proposal.action ||
+    'IncreaseLimits' in proposal.action ||
+    'ReactivateAgent' in proposal.action;
+  if (hasAgentTarget && currentAgentPolicyVersion !== undefined) {
+    if (proposal.agent_policy_version !== currentAgentPolicyVersion) {
+      return 'agent_policy_version_changed';
+    }
+  }
+  return null;
+}
+
+/** Build an atomic `new` initialization call with explicit `initial_delay_nanos` (defaults to 1 hour). */
+export function buildInitCall(params: {
+  owner: string;
+  mpcAccount: string;
+  initialDelayNanos?: bigint | string | number;
+}): GovernanceCallSpec {
+  const owner = validateNearAccountId(params.owner, 'owner');
+  const mpcAccount = validateNearAccountId(params.mpcAccount, 'mpc_account');
+  const delay = validateTimelockDelayNanos(
+    params.initialDelayNanos ?? DEFAULT_TIMELOCK_DELAY_NANOS,
+  );
+  // Emit exact integer literal for Rust u64 without JS Number rounding.
+  const argsJson = `{"owner":${JSON.stringify(owner)},"mpc_account":${JSON.stringify(mpcAccount)},"initial_delay_nanos":${delay.toString()}}`;
+  return { method: 'new', argsJson, gas: '100000000000000', deposit: '0' };
+}
+
+export function buildProposeRegisterAgentCall(params: {
+  agentId: string;
+  perTxLimitWei: bigint | string;
+  dailyCapWei: bigint | string;
+}): GovernanceCallSpec {
+  const agentId = validateNearAccountId(params.agentId, 'agent_id');
+  const perTx = toUintBigInt(params.perTxLimitWei, 'per_tx_limit');
+  const daily = toUintBigInt(params.dailyCapWei, 'daily_cap');
+  if (perTx <= 0n || perTx > daily) {
+    throw new AgentFenceError('CONFIG', 'require 0 < per_tx_limit <= daily_cap');
+  }
+  return {
+    method: 'propose_register_agent',
+    argsJson: JSON.stringify({
+      agent_id: agentId,
+      per_tx_limit: perTx.toString(),
+      daily_cap: daily.toString(),
+    }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildProposeAddDestinationCall(params: {
+  agentId: string;
+  destination: string;
+}): GovernanceCallSpec {
+  const agentId = validateNearAccountId(params.agentId, 'agent_id');
+  const destination = normalizeDestination(params.destination);
+  return {
+    method: 'propose_add_destination',
+    argsJson: JSON.stringify({ agent_id: agentId, destination }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildProposeLimitIncreaseCall(params: {
+  agentId: string;
+  perTxLimitWei: bigint | string;
+  dailyCapWei: bigint | string;
+}): GovernanceCallSpec {
+  const agentId = validateNearAccountId(params.agentId, 'agent_id');
+  const perTx = toUintBigInt(params.perTxLimitWei, 'per_tx_limit');
+  const daily = toUintBigInt(params.dailyCapWei, 'daily_cap');
+  if (perTx <= 0n || perTx > daily) {
+    throw new AgentFenceError('CONFIG', 'require 0 < per_tx_limit <= daily_cap');
+  }
+  return {
+    method: 'propose_limit_increase',
+    argsJson: JSON.stringify({
+      agent_id: agentId,
+      per_tx_limit: perTx.toString(),
+      daily_cap: daily.toString(),
+    }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildProposeReactivateAgentCall(agentId: string): GovernanceCallSpec {
+  return {
+    method: 'propose_reactivate_agent',
+    argsJson: JSON.stringify({ agent_id: validateNearAccountId(agentId, 'agent_id') }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildProposeTimelockDelayCall(delayNanos: bigint | string | number): GovernanceCallSpec {
+  const delay = validateTimelockDelayNanos(delayNanos);
+  return {
+    method: 'propose_timelock_delay',
+    argsJson: `{"delay_nanos":${delay.toString()}}`,
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildExecuteProposalCall(proposalId: bigint | string | number): GovernanceCallSpec {
+  const id = toUintBigInt(proposalId, 'proposal_id');
+  return {
+    method: 'execute_proposal',
+    argsJson: `{"proposal_id":${id.toString()}}`,
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildCancelProposalCall(proposalId: bigint | string | number): GovernanceCallSpec {
+  const id = toUintBigInt(proposalId, 'proposal_id');
+  return {
+    method: 'cancel_proposal',
+    argsJson: `{"proposal_id":${id.toString()}}`,
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildPruneInvalidatedCall(limit: bigint | string | number = 32): GovernanceCallSpec {
+  const n = toUintBigInt(limit, 'limit');
+  return {
+    method: 'prune_invalidated',
+    argsJson: `{"limit":${n.toString()}}`,
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildSetGuardianCall(guardian: string | null): GovernanceCallSpec {
+  return {
+    method: 'set_guardian',
+    argsJson: JSON.stringify({
+      guardian: guardian === null ? null : validateNearAccountId(guardian, 'guardian'),
+    }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildEmergencyPauseGlobalCall(): GovernanceCallSpec {
+  return {
+    method: 'emergency_pause_global',
+    argsJson: '{}',
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildSetGlobalPausedCall(paused: boolean): GovernanceCallSpec {
+  return {
+    method: 'set_global_paused',
+    argsJson: JSON.stringify({ paused }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildSetPolicyCall(params: {
+  agentId: string;
+  perTxLimitWei: bigint | string;
+  dailyCapWei: bigint | string;
+}): GovernanceCallSpec {
+  const agentId = validateNearAccountId(params.agentId, 'agent_id');
+  const perTx = toUintBigInt(params.perTxLimitWei, 'per_tx_limit');
+  const daily = toUintBigInt(params.dailyCapWei, 'daily_cap');
+  if (perTx <= 0n || perTx > daily) {
+    throw new AgentFenceError('CONFIG', 'require 0 < per_tx_limit <= daily_cap');
+  }
+  return {
+    method: 'set_policy',
+    argsJson: JSON.stringify({
+      agent_id: agentId,
+      per_tx_limit: perTx.toString(),
+      daily_cap: daily.toString(),
+    }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildRemoveDestinationCall(params: {
+  agentId: string;
+  destination: string;
+}): GovernanceCallSpec {
+  return {
+    method: 'remove_destination',
+    argsJson: JSON.stringify({
+      agent_id: validateNearAccountId(params.agentId, 'agent_id'),
+      destination: normalizeDestination(params.destination),
+    }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildSetPausedCall(agentId: string, paused: boolean): GovernanceCallSpec {
+  return {
+    method: 'set_paused',
+    argsJson: JSON.stringify({
+      agent_id: validateNearAccountId(agentId, 'agent_id'),
+      paused,
+    }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildRevokeAgentCall(agentId: string): GovernanceCallSpec {
+  return {
+    method: 'revoke_agent',
+    argsJson: JSON.stringify({ agent_id: validateNearAccountId(agentId, 'agent_id') }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildProposeOwnerCall(newOwner: string): GovernanceCallSpec {
+  return {
+    method: 'propose_owner',
+    argsJson: JSON.stringify({ new_owner: validateNearAccountId(newOwner, 'new_owner') }),
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildCancelOwnershipTransferCall(): GovernanceCallSpec {
+  return {
+    method: 'cancel_ownership_transfer',
+    argsJson: '{}',
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export function buildAcceptOwnershipCall(): GovernanceCallSpec {
+  return {
+    method: 'accept_ownership',
+    argsJson: '{}',
+    gas: '100000000000000',
+    deposit: '0',
+  };
+}
+
+export type RetrySafetyDecision =
+  | {
+      action: 'stop_in_flight' | 'stop_ambiguous' | 'stop_unknown';
+      allowManualRetry: false;
+      reason: string;
+      requestStatus: RequestStatus | null;
+    }
+  | {
+      action: 'use_existing';
+      allowManualRetry: false;
+      reason: string;
+      requestStatus: 'Signed';
+    }
+  | {
+      action: 'allow_manual_retry_same_id';
+      allowManualRetry: true;
+      reason: string;
+      requestStatus: null;
+      clientRequestId: string;
+    };
+
+/**
+ * Evaluate whether retrying an ambiguous `request_spend` is safe after a timeout or RPC error.
+ *
+ * Rules:
+ * - Never auto-retry an ambiguous signing operation or generate a new ID.
+ * - `Signing` / `SigningAmbiguous` -> STOP.
+ * - `Signed` -> reuse existing result; do NOT re-sign.
+ * - Missing request record alone does NOT prove the original tx failed.
+ * - Manual retry (same clientRequestId, nonce, and params) is permitted ONLY when
+ *   original tx finality is confirmed `failed`, no conflicting tx is pending, and
+ *   no request record exists.
+ */
+export function evaluateRetrySafety(params: {
+  clientRequestId: string;
+  originalTxFinality: 'succeeded' | 'failed' | 'pending' | 'unknown';
+  conflictingTxPending: boolean;
+  requestRecord: Pick<RequestRecord, 'status' | 'client_request_id'> | null;
+}): RetrySafetyDecision {
+  const clientRequestId = validateClientRequestId(params.clientRequestId);
+  if (params.requestRecord) {
+    if (params.requestRecord.status === 'Signed') {
+      return {
+        action: 'use_existing',
+        allowManualRetry: false,
+        reason: 'request is already Signed; reuse existing result instead of re-signing',
+        requestStatus: 'Signed',
+      };
+    }
+    if (params.requestRecord.status === 'Signing') {
+      return {
+        action: 'stop_in_flight',
+        allowManualRetry: false,
+        reason: 'request is currently Signing; STOP and wait for callback or timeout marking',
+        requestStatus: 'Signing',
+      };
+    }
+    return {
+      action: 'stop_ambiguous',
+      allowManualRetry: false,
+      reason: 'request is SigningAmbiguous; STOP (reservation and nonce remain conservatively locked)',
+      requestStatus: 'SigningAmbiguous',
+    };
+  }
+  if (params.conflictingTxPending) {
+    return {
+      action: 'stop_in_flight',
+      allowManualRetry: false,
+      reason: 'a conflicting transaction is still pending; STOP',
+      requestStatus: null,
+    };
+  }
+  if (params.originalTxFinality !== 'failed') {
+    return {
+      action: 'stop_unknown',
+      allowManualRetry: false,
+      reason:
+        'missing request record alone does not prove failure; verify finalized original transaction status first',
+      requestStatus: null,
+    };
+  }
+  return {
+    action: 'allow_manual_retry_same_id',
+    allowManualRetry: true,
+    reason:
+      'original transaction is confirmed failed, no conflicting tx is pending, and no request record exists; explicit manual retry allowed with the SAME clientRequestId, nonce, and parameters',
+    requestStatus: null,
+    clientRequestId,
+  };
 }
 
 /** Explicitly label off-chain broadcast observations as unverified (never proven settlement). */
@@ -460,7 +909,7 @@ function spendAmbiguousOrUnsafeError(err: unknown): Error {
   const base = err instanceof Error ? err.message : String(err ?? 'unknown error');
   return new AgentFenceError(
     'NETWORK',
-    `request_spend failed (${base}). Do not retry blindly; check \`agentfence audit\` before trying again.`,
+    `request_spend failed (${base}). Do not retry blindly; check \`agentfence audit\` before trying again (or call \`get_request_by_client_id\`).`,
   );
 }
 
@@ -569,7 +1018,7 @@ export class AgentFence {
         this.nearRpcLastGood = url;
         this.provider = new JsonRpcProvider({ url });
         const text = new TextDecoder().decode(new Uint8Array(resultBytes));
-        return JSON.parse(text);
+        return parseLosslessJson(text);
       } catch (e) {
         this.nearRpcSkipUntil.set(url, Date.now() + 60000);
         lastErr = e;
@@ -678,6 +1127,18 @@ export class AgentFence {
     return (result as RequestRecord | null) ?? null;
   }
 
+  /** Look up a request record by `(agent_id, client_request_id)` for ambiguous-retry verification. */
+  async getRequestByClientId(
+    clientRequestId: string,
+    agentAccount?: string,
+  ): Promise<RequestRecord | null> {
+    const result = await this.callView('get_request_by_client_id', {
+      agent_id: agentAccount ?? this.opts.agentAccount,
+      client_request_id: validateClientRequestId(clientRequestId),
+    });
+    return (result as RequestRecord | null) ?? null;
+  }
+
   async getNextNonce(): Promise<number> {
     const result = await this.callView('get_next_nonce', {
       agent_id: this.opts.agentAccount,
@@ -685,7 +1146,7 @@ export class AgentFence {
     return Number(result ?? 0);
   }
 
-  /** Read-only snapshot of contract governance state (owner, pending owner, guardian, pause, timelock). */
+  /** Read-only snapshot of contract governance state (owner, pending owner, guardian, pause, timelock, caps, versions). */
   async getGovernanceStatus(): Promise<GovernanceStatus> {
     return (await this.callView('get_governance_status', {})) as GovernanceStatus;
   }
@@ -698,7 +1159,29 @@ export class AgentFence {
     return result === true;
   }
 
-  /** Read-only paginated list of pending governance proposals in the current ownership epoch. */
+  /** Read-only view of the agent's strict monotonic policy_version. */
+  async getAgentPolicyVersion(agentAccount?: string): Promise<number> {
+    const result = await this.callView('get_agent_policy_version', {
+      agent_id: agentAccount ?? this.opts.agentAccount,
+    });
+    return Number(result ?? 0);
+  }
+
+  /** Read-only view of the agent's fixed-size minute + daily rate limiter state. */
+  async getRateWindow(agentAccount?: string): Promise<RateWindow | null> {
+    const result = await this.callView('get_rate_window', {
+      agent_id: agentAccount ?? this.opts.agentAccount,
+    });
+    return (result as RateWindow | null) ?? null;
+  }
+
+  /** Read-only lookup of a retained governance proposal (`null` after execution/cancel/prune). */
+  async getProposal(proposalId: number): Promise<GovernanceProposal | null> {
+    const result = await this.callView('get_proposal', { proposal_id: proposalId });
+    return (result as GovernanceProposal | null) ?? null;
+  }
+
+  /** Read-only list of valid pending governance proposals (`O(retained)`, max 32). */
   async getPendingProposals(opts?: { from?: number; limit?: number }): Promise<GovernanceProposal[]> {
     const result = await this.callView('get_pending_proposals', {
       from_id: opts?.from ?? 0,
@@ -771,7 +1254,46 @@ export class AgentFence {
       );
     }
 
-    const result = await this.requestSpend(spendArgs);
+    // Check on-chain request record by stable client_request_id BEFORE signing so
+    // duplicate/in-flight/ambiguous requests are never re-submitted.
+    const existingRecord = await this.getRequestByClientId(clientRequestId);
+    if (existingRecord) {
+      const preCheck = evaluateRetrySafety({
+        clientRequestId,
+        originalTxFinality: 'unknown',
+        conflictingTxPending: false,
+        requestRecord: existingRecord,
+      });
+      throw new AgentFenceError(
+        'NETWORK',
+        `retry_safety=${preCheck.action}: ${preCheck.reason}`,
+      );
+    }
+
+    let result: SpendContractResult;
+    try {
+      result = await this.requestSpend(spendArgs);
+    } catch (e) {
+      // After an ambiguous RPC error or timeout, perform a read-only lookup and
+      // evaluate retry safety. Never auto-retry or generate a replacement ID.
+      let postRecord: RequestRecord | null = null;
+      try {
+        postRecord = await this.getRequestByClientId(clientRequestId);
+      } catch {
+        postRecord = null;
+      }
+      const postCheck = evaluateRetrySafety({
+        clientRequestId,
+        originalTxFinality: 'unknown',
+        conflictingTxPending: false,
+        requestRecord: postRecord,
+      });
+      const base = e instanceof Error ? e.message : String(e ?? 'unknown error');
+      throw new AgentFenceError(
+        'NETWORK',
+        `${base} | retry_safety=${postCheck.action}: ${postCheck.reason}`,
+      );
+    }
 
     if (result.decision === 'Blocked') {
       return {

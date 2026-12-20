@@ -10,9 +10,37 @@ import {
   validateClientRequestId,
   feeWithinCap,
   attachSignature,
+  parseLosslessJson,
+  toUintBigInt,
+  buildInitCall,
+  buildProposeRegisterAgentCall,
+  buildProposeAddDestinationCall,
+  buildProposeLimitIncreaseCall,
+  buildProposeReactivateAgentCall,
+  buildProposeTimelockDelayCall,
+  buildExecuteProposalCall,
+  buildCancelProposalCall,
+  buildPruneInvalidatedCall,
+  buildSetGuardianCall,
+  buildEmergencyPauseGlobalCall,
+  buildSetGlobalPausedCall,
+  buildSetPolicyCall,
+  buildRemoveDestinationCall,
+  buildSetPausedCall,
+  buildRevokeAgentCall,
+  buildProposeOwnerCall,
+  buildCancelOwnershipTransferCall,
+  buildAcceptOwnershipCall,
+  isProposalStale,
+  evaluateRetrySafety,
+  DEFAULT_TIMELOCK_DELAY_NANOS,
+  MIN_TIMELOCK_DELAY_NANOS,
+  MAX_TIMELOCK_DELAY_NANOS,
   GAS_LIMIT,
   MAX_FEE_WEI,
   type SpendContractResult,
+  type GovernanceProposal,
+  type GovernanceStatus,
 } from '../src/index.js';
 
 const TEST_FCK_KEY = KeyPair.fromRandom('ed25519').toString();
@@ -256,33 +284,56 @@ describe('AgentFence.pay', () => {
           pending_owner: 'next-owner.testnet',
           guardian: 'guardian.testnet',
           global_paused: true,
-          timelock_delay_nanos: 3_600_000_000_000,
+          timelock_delay_nanos: '3600000000000',
           ownership_epoch: 0,
+          global_config_version: 1,
           pending_proposal_count: 1,
+          retained_proposal_count: 2,
+          agent_retained_proposal_count: 2,
+          max_retained_proposals: 32,
+          max_agent_retained_proposals: 28,
+          max_pending_proposals_per_agent: 8,
           revoked_agents_count: 0,
         };
       }
       if (method === 'is_agent_revoked') return true;
-      if (method === 'get_pending_proposals') {
-        return [
-          {
-            id: 0,
-            action: {
-              AddDestination: {
-                agent_id: 'agentfence-agent-9a9635f2.testnet',
-                destination: `evm:${OTHER}`,
-              },
+      if (method === 'get_agent_policy_version') return 3;
+      if (method === 'get_rate_window') {
+        return {
+          window_index: 100,
+          request_count: 2,
+          blocked_audit_count: 1,
+          day_index: 20807,
+          daily_request_count: 5,
+        };
+      }
+      if (method === 'get_request_by_client_id') {
+        return {
+          id: 0,
+          client_request_id: 'inv-1042',
+          status: 'Signed',
+          broadcast_status: 'NotBroadcast',
+          observation_verified: false,
+        };
+      }
+      if (method === 'get_pending_proposals' || method === 'get_proposal') {
+        const prop: GovernanceProposal = {
+          id: 0,
+          action: {
+            AddDestination: {
+              agent_id: 'agentfence-agent-9a9635f2.testnet',
+              destination: `evm:${OTHER}`,
             },
-            status: 'Pending',
-            proposer: 'owner.testnet',
-            ownership_epoch: 0,
-            agent_policy_version: 0,
-            created_at: 1000,
-            execute_after: 3_600_000_001_000,
-            resolved_at: null,
-            resolution_reason: null,
           },
-        ];
+          status: 'Pending',
+          proposer: 'owner.testnet',
+          ownership_epoch: 0,
+          agent_policy_version: 0,
+          global_config_version: 1,
+          created_at: '1797735617314638800',
+          execute_after: '1797739217314638800',
+        };
+        return method === 'get_proposal' ? prop : [prop];
       }
       return null;
     });
@@ -292,10 +343,300 @@ describe('AgentFence.pay', () => {
     expect(status.pending_owner).toBe('next-owner.testnet');
     expect(status.guardian).toBe('guardian.testnet');
     expect(status.global_paused).toBe(true);
+    expect(status.global_config_version).toBe(1);
+    expect(status.retained_proposal_count).toBe(2);
+    expect(status.max_agent_retained_proposals).toBe(28);
     expect(await client.isAgentRevoked()).toBe(true);
+    expect(await client.getAgentPolicyVersion()).toBe(3);
+    expect((await client.getRateWindow())?.daily_request_count).toBe(5);
+    expect((await client.getRequestByClientId('inv-1042'))?.status).toBe('Signed');
+    expect((await client.getProposal(0))?.id).toBe(0);
     const proposals = await client.getPendingProposals();
     expect(proposals).toHaveLength(1);
-    expect(proposals[0]!.execute_after).toBe(3_600_000_001_000);
+    expect(proposals[0]!.execute_after).toBe('1797739217314638800');
+  });
+
+  it('preserves large integer precision in JSON parsing and governance builders', () => {
+    const raw =
+      '{"created_at":1797735617314638800,"execute_after":1797739217314638819,"timelock_delay_nanos":604800000000000}';
+    const parsed = parseLosslessJson<{
+      created_at: string;
+      execute_after: string;
+      timelock_delay_nanos: string;
+    }>(raw);
+    expect(parsed.created_at).toBe('1797735617314638800');
+    expect(parsed.execute_after).toBe('1797739217314638819');
+    expect(parsed.timelock_delay_nanos).toBe('604800000000000');
+    expect(toUintBigInt('340282366920938463463374607431768211455', 'amount')).toBe(
+      340282366920938463463374607431768211455n,
+    );
+    expect(() => toUintBigInt(Number.MAX_SAFE_INTEGER + 1, 'unsafe')).toThrowError(
+      AgentFenceError,
+    );
+
+    const initDefault = buildInitCall({
+      owner: 'owner.testnet',
+      mpcAccount: 'v1.signer-prod.testnet',
+    });
+    expect(initDefault.argsJson).toBe(
+      `{"owner":"owner.testnet","mpc_account":"v1.signer-prod.testnet","initial_delay_nanos":${DEFAULT_TIMELOCK_DELAY_NANOS}}`,
+    );
+    expect(
+      buildInitCall({
+        owner: 'owner.testnet',
+        mpcAccount: 'v1.signer-prod.testnet',
+        initialDelayNanos: MIN_TIMELOCK_DELAY_NANOS,
+      }).argsJson,
+    ).toContain('"initial_delay_nanos":600000000000');
+    expect(() =>
+      buildInitCall({
+        owner: 'owner.testnet',
+        mpcAccount: 'v1.signer-prod.testnet',
+        initialDelayNanos: MIN_TIMELOCK_DELAY_NANOS - 1n,
+      }),
+    ).toThrowError(AgentFenceError);
+    expect(() =>
+      buildInitCall({
+        owner: 'owner.testnet',
+        mpcAccount: 'v1.signer-prod.testnet',
+        initialDelayNanos: MAX_TIMELOCK_DELAY_NANOS + 1n,
+      }),
+    ).toThrowError(AgentFenceError);
+
+    expect(
+      buildProposeRegisterAgentCall({
+        agentId: 'agent.testnet',
+        perTxLimitWei: '10000000000000000',
+        dailyCapWei: '50000000000000000',
+      }).method,
+    ).toBe('propose_register_agent');
+    expect(
+      buildProposeAddDestinationCall({ agentId: 'agent.testnet', destination: OTHER }).argsJson,
+    ).toContain(`evm:${OTHER.toLowerCase()}`);
+    expect(
+      buildProposeLimitIncreaseCall({
+        agentId: 'agent.testnet',
+        perTxLimitWei: 20n,
+        dailyCapWei: 100n,
+      }).method,
+    ).toBe('propose_limit_increase');
+    expect(buildProposeReactivateAgentCall('agent.testnet').method).toBe(
+      'propose_reactivate_agent',
+    );
+    expect(buildProposeTimelockDelayCall(600_000_000_000n).argsJson).toBe(
+      '{"delay_nanos":600000000000}',
+    );
+    expect(buildExecuteProposalCall(7).argsJson).toBe('{"proposal_id":7}');
+    expect(buildCancelProposalCall(7).method).toBe('cancel_proposal');
+    expect(buildPruneInvalidatedCall(16).argsJson).toBe('{"limit":16}');
+    expect(buildSetGuardianCall('guard.testnet').method).toBe('set_guardian');
+    expect(buildSetGuardianCall(null).argsJson).toBe('{"guardian":null}');
+    expect(buildEmergencyPauseGlobalCall().method).toBe('emergency_pause_global');
+    expect(buildSetGlobalPausedCall(false).argsJson).toBe('{"paused":false}');
+    expect(
+      buildSetPolicyCall({ agentId: 'agent.testnet', perTxLimitWei: 5n, dailyCapWei: 10n }).method,
+    ).toBe('set_policy');
+    expect(
+      buildRemoveDestinationCall({ agentId: 'agent.testnet', destination: OTHER }).method,
+    ).toBe('remove_destination');
+    expect(buildSetPausedCall('agent.testnet', true).argsJson).toContain('"paused":true');
+    expect(buildRevokeAgentCall('agent.testnet').method).toBe('revoke_agent');
+    expect(buildProposeOwnerCall('new-owner.testnet').method).toBe('propose_owner');
+    expect(buildCancelOwnershipTransferCall().method).toBe('cancel_ownership_transfer');
+    expect(buildAcceptOwnershipCall().method).toBe('accept_ownership');
+  });
+
+  it('detects stale proposals across epoch, global config version, and agent policy version', () => {
+    const baseProp: GovernanceProposal = {
+      id: 1,
+      action: { AddDestination: { agent_id: 'agent.testnet', destination: `evm:${OTHER}` } },
+      status: 'Pending',
+      proposer: 'owner.testnet',
+      ownership_epoch: 0,
+      agent_policy_version: 2,
+      global_config_version: 1,
+      created_at: '100',
+      execute_after: '200',
+    };
+    const baseStatus: Pick<GovernanceStatus, 'ownership_epoch' | 'global_config_version'> = {
+      ownership_epoch: 0,
+      global_config_version: 1,
+    };
+    expect(isProposalStale(baseProp, baseStatus, 2)).toBeNull();
+    expect(isProposalStale(baseProp, { ...baseStatus, ownership_epoch: 1 }, 2)).toBe(
+      'ownership_epoch_changed',
+    );
+    expect(isProposalStale(baseProp, { ...baseStatus, global_config_version: 2 }, 2)).toBe(
+      'global_config_version_changed',
+    );
+    expect(isProposalStale(baseProp, baseStatus, 3)).toBe('agent_policy_version_changed');
+  });
+
+  it('enforces ambiguous retry safety policy with stable clientRequestId', () => {
+    expect(
+      evaluateRetrySafety({
+        clientRequestId: 'inv-1',
+        originalTxFinality: 'succeeded',
+        conflictingTxPending: false,
+        requestRecord: { status: 'Signed', client_request_id: 'inv-1' },
+      }),
+    ).toMatchObject({ action: 'use_existing', allowManualRetry: false });
+
+    expect(
+      evaluateRetrySafety({
+        clientRequestId: 'inv-1',
+        originalTxFinality: 'pending',
+        conflictingTxPending: false,
+        requestRecord: { status: 'Signing', client_request_id: 'inv-1' },
+      }),
+    ).toMatchObject({ action: 'stop_in_flight', allowManualRetry: false });
+
+    expect(
+      evaluateRetrySafety({
+        clientRequestId: 'inv-1',
+        originalTxFinality: 'unknown',
+        conflictingTxPending: false,
+        requestRecord: { status: 'SigningAmbiguous', client_request_id: 'inv-1' },
+      }),
+    ).toMatchObject({ action: 'stop_ambiguous', allowManualRetry: false });
+
+    // Missing record alone does NOT establish failure!
+    expect(
+      evaluateRetrySafety({
+        clientRequestId: 'inv-1',
+        originalTxFinality: 'unknown',
+        conflictingTxPending: false,
+        requestRecord: null,
+      }),
+    ).toMatchObject({ action: 'stop_unknown', allowManualRetry: false });
+
+    // Conflicting tx pending blocks manual retry.
+    expect(
+      evaluateRetrySafety({
+        clientRequestId: 'inv-1',
+        originalTxFinality: 'failed',
+        conflictingTxPending: true,
+        requestRecord: null,
+      }),
+    ).toMatchObject({ action: 'stop_in_flight', allowManualRetry: false });
+
+    // Only confirmed failed + no conflict + no record allows explicit manual retry with same ID.
+    expect(
+      evaluateRetrySafety({
+        clientRequestId: 'inv-1',
+        originalTxFinality: 'failed',
+        conflictingTxPending: false,
+        requestRecord: null,
+      }),
+    ).toMatchObject({
+      action: 'allow_manual_retry_same_id',
+      allowManualRetry: true,
+      clientRequestId: 'inv-1',
+    });
+  });
+
+  it('pay() enforces evaluateRetrySafety pre-flight for Signing, SigningAmbiguous, and Signed records', async () => {
+    for (const [status, expectedAction] of [
+      ['Signing', 'stop_in_flight'],
+      ['SigningAmbiguous', 'stop_ambiguous'],
+      ['Signed', 'use_existing'],
+    ] as const) {
+      const nearRequestSpend = vi.fn(async () => allowedResult());
+      const { client } = makeClient({
+        ...evmDeps,
+        nearCallView: async (method: string) => {
+          if (method === 'preview_payload') return LOCAL_TX.payloadHash;
+          if (method === 'get_request_by_client_id') {
+            return {
+              id: 3,
+              client_request_id: 'test-req-0',
+              status,
+            };
+          }
+          return null;
+        },
+        nearRequestSpend,
+      });
+
+      await expect(
+        client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0' }),
+      ).rejects.toMatchObject({
+        code: 'NETWORK',
+        message: expect.stringContaining(`retry_safety=${expectedAction}`),
+      });
+      expect(nearRequestSpend).not.toHaveBeenCalled();
+    }
+  });
+
+  it('pay() queries get_request_by_client_id after an ambiguous timeout error without retrying or replacing clientRequestId', async () => {
+    let lookupCalls = 0;
+    const seenIds: string[] = [];
+    const nearRequestSpend = vi.fn(async () => {
+      throw new AgentFenceError('NETWORK', 'request_spend failed (ETIMEDOUT)');
+    });
+    const { client } = makeClient({
+      ...evmDeps,
+      nearCallView: async (method: string, args: Record<string, unknown>) => {
+        if (method === 'preview_payload') return LOCAL_TX.payloadHash;
+        if (method === 'get_request_by_client_id') {
+          lookupCalls += 1;
+          seenIds.push(String(args.client_request_id));
+          // First call (pre-flight): null. Second call (post-timeout): SigningAmbiguous.
+          return lookupCalls === 1
+            ? null
+            : { id: 9, client_request_id: 'stable-id-99', status: 'SigningAmbiguous' };
+        }
+        return null;
+      },
+      nearRequestSpend,
+    });
+
+    await expect(
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'stable-id-99' }),
+    ).rejects.toMatchObject({
+      code: 'NETWORK',
+      message: expect.stringContaining('retry_safety=stop_ambiguous'),
+    });
+    expect(nearRequestSpend).toHaveBeenCalledTimes(1);
+    expect(seenIds).toEqual(['stable-id-99', 'stable-id-99']);
+  });
+
+  it('pay() preserves identical clientRequestId, nonce, and parameters on explicit manual retry when no record exists', async () => {
+    const capturedArgs: Array<Record<string, unknown>> = [];
+    const nearRequestSpend = vi
+      .fn()
+      .mockRejectedValueOnce(new AgentFenceError('NETWORK', 'confirmed failed'))
+      .mockResolvedValueOnce(allowedResult());
+    const { client } = makeClient({
+      ...evmDeps,
+      recoverSigner: async () => DERIVED,
+      nearCallView: async (method: string) => {
+        if (method === 'preview_payload') return LOCAL_TX.payloadHash;
+        return null; // No request record created
+      },
+      nearRequestSpend: async (args: Record<string, unknown>) => {
+        capturedArgs.push({ ...args });
+        return nearRequestSpend();
+      },
+    });
+
+    // First attempt fails ambiguously -> stop_unknown (no auto-retry)
+    await expect(
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'manual-retry-1' }),
+    ).rejects.toMatchObject({
+      message: expect.stringContaining('retry_safety=stop_unknown'),
+    });
+    expect(capturedArgs).toHaveLength(1);
+
+    // Explicit manual retry with the SAME clientRequestId after operator verifies failure
+    const second = await client.pay({
+      to: OTHER,
+      amountWei: 50n,
+      clientRequestId: 'manual-retry-1',
+    });
+    expect(second.decision).toBe('Allowed');
+    expect(capturedArgs).toHaveLength(2);
+    expect(capturedArgs[1]).toEqual(capturedArgs[0]);
   });
 
   it('genuine block: does not broadcast', async () => {
