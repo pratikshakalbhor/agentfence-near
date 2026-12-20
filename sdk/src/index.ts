@@ -2343,8 +2343,14 @@ export class AgentFence {
         );
       }
 
+      if (!result.unsigned_tx || typeof result.unsigned_tx !== 'string') {
+        throw new AgentFenceError(
+          'PAYLOAD_MISMATCH',
+          'Allowed result missing unsigned_tx required for local EIP-1559 transaction binding check',
+        );
+      }
+
       if (
-        result.unsigned_tx &&
         result.unsigned_tx.toLowerCase().replace(/^0x/, '') !== localUnsignedHex
       ) {
         throw new AgentFenceError(
@@ -2358,6 +2364,13 @@ export class AgentFence {
         localTx.payloadHash,
         attached,
       );
+      // SECURITY: recovered-signer verification is only as trustworthy as the
+      // expected signer address (`derived.address`). That address is produced by
+      // the off-chain MPC/RPC derivation path (`deriveEvmAddress`), so the SDK
+      // trusts that derivation to be authentic. If an attacker can substitute a
+      // different expected address, signer comparison no longer binds the
+      // signature to the intended agent. This is an explicit trust assumption,
+      // not something the SDK can verify on-chain.
       if (recovered.toLowerCase() !== derived.address.toLowerCase()) {
         throw new AgentFenceError(
           'SIGNER_MISMATCH',

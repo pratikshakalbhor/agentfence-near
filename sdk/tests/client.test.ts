@@ -774,3 +774,332 @@ describe('request_spend single-attempt conservative submission', () => {
     expect(submissionFetch).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
+  const SECP256K1N =
+    BigInt('0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141');
+
+  const validSig = {
+    big_r: {
+      affine_point: '03d7d9558b3d9f19ffddce530f86754b180bc96517547e126174bb24b94e0bcbb9',
+    },
+    s: { scalar: '20bb7e728ea91809eb332daa03750c9f7cc51525bddc43b2019f016904255974' },
+    recovery_id: 1,
+  };
+
+  function sig(overrides: Record<string, unknown> = {}) {
+    return { ...validSig, ...overrides };
+  }
+
+  describe('attachSignature format and scalar boundary validation', () => {
+    it('serializes a valid EIP-1559 tx without an embedded signature field', () => {
+      const attached = attachSignature(
+        allowedResult({ signature: sig() }),
+        DEFAULT_SPEND_ARGS,
+      );
+      expect(attached.signedTx).toMatch(/^0x02/);
+      expect(attached.lowSApplied).toBe(false);
+    });
+
+    it('throws SIGNATURE_MISSING when signature is null', () => {
+      expect(() =>
+        attachSignature(allowedResult({ signature: null }), DEFAULT_SPEND_ARGS),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING when big_r.affine_point is missing', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({ signature: sig({ big_r: undefined }) }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING for big_r with wrong curve-point prefix', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({
+            signature: sig({ big_r: { affine_point: '04deadbeef'.repeat(8) } }),
+          }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING for big_r with invalid hex characters', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({
+            signature: sig({ big_r: { affine_point: '03' + 'z'.repeat(64) } }),
+          }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING for big_r with wrong length', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({
+            signature: sig({ big_r: { affine_point: '03' + 'a'.repeat(63) } }),
+          }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING when s.scalar is missing', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({ signature: sig({ s: undefined }) }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING for s.scalar with invalid hex characters', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({ signature: sig({ s: { scalar: 'zz' } }) }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING for s.scalar longer than 64 hex chars', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({ signature: sig({ s: { scalar: 'a'.repeat(65) } }) }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING for recovery_id other than 0 or 1', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({ signature: sig({ recovery_id: 2 }) }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING when r is zero', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({
+            signature: sig({ big_r: { affine_point: '02' + '0'.repeat(64) } }),
+          }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING when r is at or above the curve order n', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({
+            signature: sig({
+              big_r: { affine_point: '03' + SECP256K1N.toString(16) },
+            }),
+          }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING when s is zero', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({ signature: sig({ s: { scalar: '0' } }) }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('throws SIGNATURE_MISSING when s is at or above the curve order n', () => {
+      expect(() =>
+        attachSignature(
+          allowedResult({
+            signature: sig({ s: { scalar: SECP256K1N.toString(16) } }),
+          }),
+          DEFAULT_SPEND_ARGS,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'SIGNATURE_MISSING' }));
+    });
+
+    it('keeps s unchanged when s is below n/2 (no low-s normalization)', () => {
+      const attached = attachSignature(
+        allowedResult({ signature: sig({ s: { scalar: '1' } }) }),
+        DEFAULT_SPEND_ARGS,
+      );
+      expect(attached.lowSApplied).toBe(false);
+      expect(attached.s).toBe(1n);
+    });
+
+    it('applies low-s normalization and flips yParity when s is above n/2', () => {
+      const attached = attachSignature(
+        allowedResult({
+          signature: sig({ s: { scalar: (SECP256K1N - 1n).toString(16) } }),
+        }),
+        DEFAULT_SPEND_ARGS,
+      );
+      expect(attached.lowSApplied).toBe(true);
+      expect(attached.s).toBe(1n);
+      expect(attached.yParity).toBe(0);
+    });
+
+    it('accepts recovery_id 0 and produces a valid signedTx prefix', () => {
+      const attached = attachSignature(
+        allowedResult({ signature: sig({ recovery_id: 0 }) }),
+        DEFAULT_SPEND_ARGS,
+      );
+      expect(attached.signedTx).toMatch(/^0x02/);
+      expect(attached.yParity).toBe(0);
+    });
+  });
+
+  describe('pay gates broadcast eligibility on tx binding and signature', () => {
+    function makeBroadcastClient(nearRequestSpend: () => Promise<SpendContractResult>) {
+      const broadcastSepolia = vi.fn(async () => ({
+        hash: '0xhashhashhashhashhashhashhashhashhashhashhashhashhashhashhashhash' as `0x${string}`,
+        status: 'success',
+        blockNumber: 1n,
+      }));
+      const { client } = makeClient({
+        ...evmDeps,
+        nearRequestSpend,
+        recoverSigner: async () => DERIVED,
+        broadcastSepolia,
+      });
+      return { client, broadcastSepolia };
+    }
+
+    it('rejects Allowed result missing signature before broadcast (SIGNATURE_MISSING)', async () => {
+      const { client, broadcastSepolia } = makeBroadcastClient(() =>
+        Promise.resolve(allowedResult({ signature: null })),
+      );
+      await expect(
+        client.pay({
+          to: OTHER,
+          amountWei: 50n,
+          clientRequestId: 'def-missing-sig',
+          broadcast: true,
+        }),
+      ).rejects.toMatchObject({ code: 'SIGNATURE_MISSING' });
+      expect(broadcastSepolia).not.toHaveBeenCalled();
+    });
+
+    it('rejects Allowed result missing unsigned_tx before broadcast (PAYLOAD_MISMATCH)', async () => {
+      const { client, broadcastSepolia } = makeBroadcastClient(() =>
+        Promise.resolve(allowedResult({ unsigned_tx: null })),
+      );
+      await expect(
+        client.pay({
+          to: OTHER,
+          amountWei: 50n,
+          clientRequestId: 'def-missing-unsigned-tx',
+          broadcast: true,
+        }),
+      ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
+      expect(broadcastSepolia).not.toHaveBeenCalled();
+    });
+
+    it('rejects Allowed result missing payload_hash before broadcast (PAYLOAD_MISMATCH)', async () => {
+      const { client, broadcastSepolia } = makeBroadcastClient(() =>
+        Promise.resolve(allowedResult({ payload_hash: null })),
+      );
+      await expect(
+        client.pay({
+          to: OTHER,
+          amountWei: 50n,
+          clientRequestId: 'def-missing-payload-hash',
+          broadcast: true,
+        }),
+      ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
+      expect(broadcastSepolia).not.toHaveBeenCalled();
+    });
+
+    it('rejects tampered unsigned_tx bytes before broadcast (PAYLOAD_MISMATCH)', async () => {
+      const { client, broadcastSepolia } = makeBroadcastClient(() =>
+        Promise.resolve(allowedResult({ unsigned_tx: '02deadbeef' })),
+      );
+      await expect(
+        client.pay({
+          to: OTHER,
+          amountWei: 50n,
+          clientRequestId: 'def-tampered-unsigned-tx',
+          broadcast: true,
+        }),
+      ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
+      expect(broadcastSepolia).not.toHaveBeenCalled();
+    });
+
+    it('rejects tampered payload_hash before broadcast (PAYLOAD_MISMATCH)', async () => {
+      const fakeHash = 'aa'.repeat(32);
+      const broadcastSepolia = vi.fn(async () => ({
+        hash: '0xhashhashhashhashhashhashhashhashhashhashhashhashhashhashhashhash' as `0x${string}`,
+        status: 'success',
+        blockNumber: 1n,
+      }));
+      const { client } = makeClient({
+        ...evmDeps,
+        nearCallView: async () => fakeHash,
+        nearRequestSpend: async () => allowedResult({ payload_hash: fakeHash }),
+        recoverSigner: async () => DERIVED,
+        broadcastSepolia,
+      });
+      await expect(
+        client.pay({
+          to: OTHER,
+          amountWei: 50n,
+          clientRequestId: 'def-tampered-payload-hash',
+          broadcast: true,
+        }),
+      ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
+      expect(broadcastSepolia).not.toHaveBeenCalled();
+    });
+
+    it('rejects signer mismatch before broadcast (SIGNER_MISMATCH)', async () => {
+      const { client } = makeBroadcastClient(() =>
+        Promise.resolve(allowedResult()),
+      );
+      // Override recoverSigner to return a different address.
+      const deps = (client as unknown as { deps: Record<string, unknown> }).deps;
+      deps.recoverSigner = async () => OTHER;
+      await expect(
+        client.pay({
+          to: OTHER,
+          amountWei: 50n,
+          clientRequestId: 'def-signer-mismatch',
+          broadcast: true,
+        }),
+      ).rejects.toMatchObject({ code: 'SIGNER_MISMATCH' });
+    });
+
+    it('allows broadcast only when signature, tx binding, payload hash and signer all pass', async () => {
+      const broadcastSepolia = vi.fn(async () => ({
+        hash: '0xhashhashhashhashhashhashhashhashhashhashhashhashhashhashhashhash' as `0x${string}`,
+        status: 'success',
+        blockNumber: 1n,
+      }));
+      const { client } = makeClient({
+        ...evmDeps,
+        nearRequestSpend: async () => allowedResult(),
+        recoverSigner: async () => DERIVED,
+        broadcastSepolia,
+      });
+      const result = await client.pay({
+        to: OTHER,
+        amountWei: 50n,
+        clientRequestId: 'def-fully-valid',
+        broadcast: true,
+      });
+      expect(result.decision).toBe('Allowed');
+      expect(result.signedTx).toBeDefined();
+      expect(broadcastSepolia).toHaveBeenCalledTimes(1);
+      expect(result.txHash).toBeDefined();
+    });
+  });
+});
