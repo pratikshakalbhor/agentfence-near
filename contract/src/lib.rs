@@ -5312,6 +5312,538 @@ mod tests {
         assert!(case_b.is_nonce_claimed(agent.clone(), 0));
     }
 
+    // ============================================================================
+    // Phase 3C Gate C2.1: Property-based tests P09-P12 (test-only)
+    // ============================================================================
+
+    // --- P09: Ambiguous signing safety (INV-06) ---
+    proptest! {
+        #[test]
+        fn prop_ambiguous_signing_safety(
+            amount in prop_oneof![Just(1u128), Just(ONE_ETH), 1u128..=ONE_ETH],
+            mode in 0u8..=4,
+            dt_offset in prop_oneof![
+                Just(0u64),
+                Just(SIGNING_TIMEOUT_NANOS - 1),
+                Just(SIGNING_TIMEOUT_NANOS),
+                Just(SIGNING_TIMEOUT_NANOS + 100),
+            ],
+            caller_is_owner in any::<bool>(),
+            repeat_callbacks in 1u8..=3,
+        ) {
+            let mut c = fresh_fence_with("owner.near", T, DEFAULT_BALANCE_NEAR, Vec::new());
+            // Reserve fee-inclusive headroom so generated `amount = ONE_ETH` is valid for policy.
+            let max_cost = ONE_ETH + DEFAULT_FEE_WEI;
+            let agent = prop_register_agent(&mut c, max_cost, 5 * max_cost);
+            let cost = amount + DEFAULT_FEE_WEI;
+
+            accept_and_drop_promise(prop_spend_with_nonce(
+                &mut c, &agent, EVM_DEST, amount, 0, "p09-req-0",
+            ));
+            prop_assert_eq!(c.get_spent_today(agent.clone()), U128(cost));
+            prop_assert_eq!(c.get_next_nonce(agent.clone()), 1);
+            prop_assert_eq!(c.get_pending_sign_count(), 1);
+            prop_assert!(c.is_nonce_claimed(agent.clone(), 0));
+            prop_assert!(c.get_request(0).unwrap().mpc_deposit_encumbered);
+
+            match mode {
+                0 | 1 | 2 => {
+                    for _ in 0..repeat_callbacks {
+                        let bad_result = match mode {
+                            0 => PromiseResult::Failed,
+                            1 => PromiseResult::Successful(b"not-valid-json".to_vec()),
+                            _ => {
+                                let mut s = valid_sig();
+                                s.recovery_id = 2; // invalid recovery_id
+                                PromiseResult::Successful(near_sdk::serde_json::to_vec(&s).unwrap())
+                            }
+                        };
+                        let out = deliver_callback(&mut c, 0, T + dt_offset, bad_result);
+                        prop_assert_eq!(out.decision, Decision::Blocked);
+                        prop_assert!(out.signature.is_none());
+                    }
+                    let rec = c.get_request(0).unwrap();
+                    prop_assert_eq!(rec.status, RequestStatus::SigningAmbiguous);
+                    prop_assert!(!rec.mpc_deposit_encumbered);
+                    prop_assert_eq!(c.get_pending_sign_count(), 0);
+                    prop_assert_eq!(c.get_spent_today(agent.clone()), U128(cost));
+                    prop_assert!(c.is_nonce_claimed(agent.clone(), 0));
+                }
+                3 => {
+                    let caller = if caller_is_owner { "owner.near" } else { "attacker.near" };
+                    ctx_at(caller, T + dt_offset);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        c.mark_signing_ambiguous(0)
+                    }));
+                    if !caller_is_owner || dt_offset < SIGNING_TIMEOUT_NANOS {
+                        prop_assert!(res.is_err());
+                        let rec = c.get_request(0).unwrap();
+                        prop_assert_eq!(rec.status, RequestStatus::Signing);
+                        prop_assert!(rec.mpc_deposit_encumbered);
+                        prop_assert_eq!(c.get_pending_sign_count(), 1);
+                    } else {
+                        prop_assert_eq!(res.unwrap(), RequestStatus::SigningAmbiguous);
+                        let rec = c.get_request(0).unwrap();
+                        prop_assert_eq!(rec.status, RequestStatus::SigningAmbiguous);
+                        // Owner ambiguity marking MUST retain deposit encumbrance & pending count.
+                        prop_assert!(rec.mpc_deposit_encumbered);
+                        prop_assert_eq!(c.get_pending_sign_count(), 1);
+                        // Repeated mark_signing_ambiguous must fail closed.
+                        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            c.mark_signing_ambiguous(0)
+                        }));
+                        prop_assert!(second.is_err());
+                        prop_assert_eq!(c.get_pending_sign_count(), 1);
+                    }
+                    prop_assert_eq!(c.get_spent_today(agent.clone()), U128(cost));
+                    prop_assert!(c.is_nonce_claimed(agent.clone(), 0));
+                }
+                _ => {
+                    // Owner marks ambiguous after timeout, then late valid callback settles once.
+                    ctx_at("owner.near", T + SIGNING_TIMEOUT_NANOS);
+                    prop_assert_eq!(c.mark_signing_ambiguous(0), RequestStatus::SigningAmbiguous);
+                    prop_assert_eq!(c.get_pending_sign_count(), 1);
+                    prop_assert!(c.get_request(0).unwrap().mpc_deposit_encumbered);
+
+                    let sig_bytes = near_sdk::serde_json::to_vec(&valid_sig()).unwrap();
+                    for _ in 0..repeat_callbacks {
+                        let out = deliver_callback(
+                            &mut c, 0, T + SIGNING_TIMEOUT_NANOS + 1, PromiseResult::Successful(sig_bytes.clone()),
+                        );
+                        prop_assert_eq!(out.decision, Decision::Allowed);
+                        prop_assert!(out.signature.is_some());
+                    }
+                    let rec = c.get_request(0).unwrap();
+                    prop_assert_eq!(rec.status, RequestStatus::Signed);
+                    prop_assert!(!rec.mpc_deposit_encumbered);
+                    prop_assert_eq!(c.get_pending_sign_count(), 0);
+                    prop_assert_eq!(c.get_spent_today(agent.clone()), U128(cost));
+                    prop_assert!(c.is_nonce_claimed(agent.clone(), 0));
+                }
+            }
+
+            // Reusing claimed nonce 0 must remain blocked regardless of outcome.
+            ctx_at(agent.as_str(), T + dt_offset);
+            let retry = unwrap_value(prop_spend_with_nonce(
+                &mut c, &agent, EVM_DEST, 1u128, 0, "p09-reuse-0",
+            ));
+            prop_assert_eq!(retry.decision, Decision::Blocked);
+            prop_assert_eq!(retry.reason.as_deref(), Some("nonce already used or below floor"));
+        }
+    }
+
+    // --- P10: Callback binding and idempotency (INV-07) ---
+    // Note: Contract validates `SignResult` structure (`recovery_id in {0, 1}`,
+    // non-empty ASCII hex `big_r` & `s`), NOT full ECDSA cryptographic recovery.
+    proptest! {
+        #[test]
+        fn prop_callback_binding_and_idempotency(
+            amount1 in 1u128..=ONE_ETH,
+            amount2 in 1u128..=ONE_ETH,
+            tamper_kind in 0u8..=8,
+            outcome_kind in 0u8..=3,
+            dup_count in 1u8..=3,
+        ) {
+            let mut c = fresh_fence_with("owner.near", T, DEFAULT_BALANCE_NEAR, Vec::new());
+            let agent = prop_register_agent(&mut c, ONE_ETH, 5 * ONE_ETH);
+            let total_reserved = amount1 + DEFAULT_FEE_WEI + amount2 + DEFAULT_FEE_WEI;
+
+            accept_and_drop_promise(prop_spend_with_nonce(&mut c, &agent, EVM_DEST, amount1, 0, "p10-r0"));
+            accept_and_drop_promise(prop_spend_with_nonce(&mut c, &agent, EVM_DEST, amount2, 1, "p10-r1"));
+            let r0 = c.get_request(0).unwrap();
+            let r1_before = c.get_request(1).unwrap();
+            prop_assert_eq!(c.get_pending_sign_count(), 2);
+
+            // 1. Authorization / unknown request / binding mismatch must fail closed.
+            let sig_bytes = near_sdk::serde_json::to_vec(&valid_sig()).unwrap();
+            match tamper_kind {
+                0 => {
+                    ctx_with_promise_result("attacker.near", T, PromiseResult::Successful(sig_bytes.clone()));
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        c.on_sign(
+                            r0.agent_id.clone(), r0.amount, r0.reserved, r0.day_index, r0.audit_id,
+                            r0.id, r0.destination.clone(), r0.payload_hash.clone().unwrap(), r0.unsigned_tx.clone().unwrap(),
+                        )
+                    }));
+                    prop_assert!(res.is_err());
+                }
+                1 => {
+                    ctx_with_promise_result("fence.near", T, PromiseResult::Successful(sig_bytes.clone()));
+                    let out = c.on_sign(
+                        r0.agent_id.clone(), r0.amount, r0.reserved, r0.day_index, r0.audit_id,
+                        999, r0.destination.clone(), r0.payload_hash.clone().unwrap(), r0.unsigned_tx.clone().unwrap(),
+                    );
+                    prop_assert_eq!(out.decision, Decision::Blocked);
+                    prop_assert_eq!(out.reason.as_deref(), Some("unknown request id"));
+                }
+                k => {
+                    ctx_with_promise_result("fence.near", T, PromiseResult::Successful(sig_bytes.clone()));
+                    let mut ag = r0.agent_id.clone();
+                    let mut am = r0.amount;
+                    let mut rv = r0.reserved;
+                    let mut dy = r0.day_index;
+                    let mut au = r0.audit_id;
+                    let mut ph = r0.payload_hash.clone().unwrap();
+                    let mut ut = r0.unsigned_tx.clone().unwrap();
+                    match k {
+                        2 => ag = account("other-agent.near"),
+                        3 => am = U128(am.0.saturating_add(1)),
+                        4 => rv = U128(rv.0.saturating_add(1)),
+                        5 => dy = dy.saturating_add(1),
+                        6 => au = au.saturating_add(1),
+                        7 => ph = "00".repeat(32),
+                        _ => ut = "deadbeef".to_string(),
+                    }
+                    let out = c.on_sign(ag, am, rv, dy, au, r0.id, r0.destination.clone(), ph, ut);
+                    prop_assert_eq!(out.decision, Decision::Blocked);
+                    prop_assert_eq!(out.reason.as_deref(), Some("callback binding mismatch"));
+                }
+            }
+            // Nothing mutated after rejected callback.
+            prop_assert_eq!(c.get_request(0).unwrap().status, RequestStatus::Signing);
+            prop_assert_eq!(c.get_pending_sign_count(), 2);
+            prop_assert_eq!(c.get_spent_today(agent.clone()), U128(total_reserved));
+            prop_assert_eq!(c.get_request(1).unwrap().status, r1_before.status);
+
+            // 2. Deliver actual callback outcome on request 0 and verify idempotency.
+            let pr = match outcome_kind {
+                0 => PromiseResult::Successful(sig_bytes),
+                1 => PromiseResult::Failed,
+                2 => PromiseResult::Successful(b"{bad-json".to_vec()),
+                _ => {
+                    let mut s = valid_sig();
+                    s.s.scalar = "".to_string(); // structurally invalid empty scalar
+                    PromiseResult::Successful(near_sdk::serde_json::to_vec(&s).unwrap())
+                }
+            };
+            let first = deliver_callback(&mut c, 0, T + 5, pr);
+            if outcome_kind == 0 {
+                prop_assert_eq!(first.decision, Decision::Allowed);
+                prop_assert_eq!(c.get_request(0).unwrap().status, RequestStatus::Signed);
+                // Duplicate callbacks (even with Failed) return cached Allowed & signature.
+                for _ in 0..dup_count {
+                    let dup = deliver_callback(&mut c, 0, T + 10, PromiseResult::Failed);
+                    prop_assert_eq!(dup.decision, Decision::Allowed);
+                    prop_assert_eq!(dup.signature.as_ref().map(|x| x.recovery_id), Some(1));
+                }
+            } else {
+                prop_assert_eq!(first.decision, Decision::Blocked);
+                prop_assert_eq!(c.get_request(0).unwrap().status, RequestStatus::SigningAmbiguous);
+                for _ in 0..dup_count {
+                    let dup = deliver_callback(&mut c, 0, T + 10, PromiseResult::Failed);
+                    prop_assert_eq!(dup.decision, Decision::Blocked);
+                    prop_assert!(dup.signature.is_none());
+                }
+            }
+
+            // Unrelated request 1 and global financial state are strictly preserved.
+            let r1_after = c.get_request(1).unwrap();
+            prop_assert_eq!(r1_after.status, RequestStatus::Signing);
+            prop_assert!(r1_after.mpc_deposit_encumbered);
+            prop_assert_eq!(r1_after.amount, r1_before.amount);
+            prop_assert_eq!(c.get_pending_sign_count(), 1);
+            prop_assert_eq!(c.get_spent_today(agent.clone()), U128(total_reserved));
+            prop_assert!(c.is_nonce_claimed(agent.clone(), 0));
+            prop_assert!(c.is_nonce_claimed(agent.clone(), 1));
+        }
+    }
+
+    // --- P11: Rate-limit enforcement (INV-16) ---
+    proptest! {
+        #[test]
+        fn prop_rate_limit_enforcement(
+            minute_attempts in 19u32..=23,
+            blocked_in_window in 0u32..=7,
+            roll_minute in any::<bool>(),
+            roll_day in any::<bool>(),
+            check_daily_cap in any::<bool>(),
+        ) {
+            let mut c = fresh_fence_with("owner.near", T, 10_000, Vec::new());
+            let agent_a = prop_register_agent(&mut c, ONE_ETH, 1_000 * ONE_ETH);
+            let agent_b = prop_register_agent(&mut c, ONE_ETH, 1_000 * ONE_ETH);
+            // Persist initial agent registration writes before starting per-tx calls.
+            flush_storage(&mut c);
+            let cost = 10u128 + DEFAULT_FEE_WEI;
+
+            // 1. Exercise per-minute accepted request boundary (MAX_REQUESTS_PER_WINDOW = 20).
+            let mut accepted = 0u32;
+            let mut rate_limited = 0u32;
+            let mut expected_spent = 0u128;
+            let mut expected_audits = 0u64;
+
+            for i in 0..minute_attempts {
+                ctx_at(agent_a.as_str(), T);
+                let n = c.get_next_nonce(agent_a.clone());
+                let res = c.request_spend(
+                    EVM_DEST.to_string(),
+                    U128(10),
+                    n,
+                    U128(DEFAULT_MAX_FEE_PER_GAS),
+                    U128(0),
+                    ETH_TRANSFER_GAS_LIMIT,
+                    format!("p11-a-{i}"),
+                );
+                if i < MAX_REQUESTS_PER_WINDOW {
+                    accept_and_drop_promise(res);
+                    flush_storage(&mut c);
+                    accepted += 1;
+                    expected_spent += cost;
+                    expected_audits += 1;
+                } else {
+                    let b = unwrap_value(res);
+                    flush_storage(&mut c);
+                    prop_assert_eq!(b.decision, Decision::Blocked);
+                    prop_assert_eq!(b.reason.as_deref(), Some("rate limit exceeded"));
+                    rate_limited += 1;
+                    // Rate-limited calls must NOT append persistent audit entries or touch spent/nonce.
+                    prop_assert_eq!(c.get_audit_log_len(), expected_audits);
+                    prop_assert_eq!(c.get_spent_today(agent_a.clone()), U128(expected_spent));
+                    prop_assert_eq!(c.get_next_nonce(agent_a.clone()), accepted as u64);
+                }
+            }
+            prop_assert_eq!(accepted, minute_attempts.min(MAX_REQUESTS_PER_WINDOW));
+            prop_assert_eq!(rate_limited, minute_attempts.saturating_sub(MAX_REQUESTS_PER_WINDOW));
+
+            // 2. Agent B is completely independent of Agent A's rate window.
+            ctx_at(agent_b.as_str(), T);
+            accept_and_drop_promise(prop_spend_with_nonce(&mut c, &agent_b, EVM_DEST, 10, 0, "p11-b-0"));
+            flush_storage(&mut c);
+            expected_audits += 1;
+            prop_assert_eq!(c.get_spent_today(agent_b.clone()), U128(cost));
+
+            // 3. Blocked-request audit cap per minute window (MAX_BLOCKED_AUDITS_PER_WINDOW = 5).
+            let mut b_audits_added = 0u64;
+            for j in 0..blocked_in_window {
+                ctx_at(agent_b.as_str(), T);
+                let out = unwrap_value(c.request_spend(
+                    EVM_DEST.to_string(),
+                    U128(10),
+                    1,
+                    U128(DEFAULT_MAX_FEE_PER_GAS),
+                    U128(0),
+                    ETH_TRANSFER_GAS_LIMIT,
+                    "".to_string(), // invalid client_request_id
+                ));
+                flush_storage(&mut c);
+                prop_assert_eq!(out.decision, Decision::Blocked);
+                if j < MAX_BLOCKED_AUDITS_PER_WINDOW {
+                    b_audits_added += 1;
+                }
+                prop_assert_eq!(c.get_audit_log_len(), expected_audits + b_audits_added);
+                prop_assert_eq!(c.get_spent_today(agent_b.clone()), U128(cost));
+            }
+            expected_audits += b_audits_added;
+
+            // 4. Window rollover (minute vs UTC day).
+            if roll_minute {
+                let t_next = T + RATE_WINDOW_NANOS;
+                ctx_at(agent_a.as_str(), t_next);
+                let n = c.get_next_nonce(agent_a.clone());
+                accept_and_drop_promise(c.request_spend(
+                    EVM_DEST.to_string(),
+                    U128(10),
+                    n,
+                    U128(DEFAULT_MAX_FEE_PER_GAS),
+                    U128(DEFAULT_MAX_FEE_PER_GAS),
+                    ETH_TRANSFER_GAS_LIMIT,
+                    "p11-roll-min".to_string(),
+                ));
+                flush_storage(&mut c);
+                expected_spent += cost;
+                expected_audits += 1;
+                prop_assert_eq!(c.get_spent_today(agent_a.clone()), U128(expected_spent));
+                prop_assert_eq!(c.get_audit_log_len(), expected_audits);
+            }
+
+            // 5. Daily request cap exhaustion (100/day) and UTC day rollover.
+            if check_daily_cap {
+                let mut cur_t = if roll_minute { T + RATE_WINDOW_NANOS * 2 } else { T + RATE_WINDOW_NANOS };
+                let mut daily_used = c.get_rate_window(agent_a.clone()).unwrap().daily_request_count;
+                let mut min_used = 0u32;
+                let mut req_idx = 0u32;
+                while daily_used < MAX_REQUESTS_PER_DAY {
+                    if min_used >= MAX_REQUESTS_PER_WINDOW {
+                        cur_t += RATE_WINDOW_NANOS;
+                        min_used = 0;
+                    }
+                    ctx_at(agent_a.as_str(), cur_t);
+                    let n = c.get_next_nonce(agent_a.clone());
+                    accept_and_drop_promise(c.request_spend(
+                        EVM_DEST.to_string(),
+                        U128(10),
+                        n,
+                        U128(DEFAULT_MAX_FEE_PER_GAS),
+                        U128(DEFAULT_MAX_FEE_PER_GAS),
+                        ETH_TRANSFER_GAS_LIMIT,
+                        format!("p11-day-{req_idx}"),
+                    ));
+                    flush_storage(&mut c);
+                    daily_used += 1;
+                    min_used += 1;
+                    req_idx += 1;
+                    expected_spent += cost;
+                    expected_audits += 1;
+                }
+                prop_assert_eq!(c.get_spent_today(agent_a.clone()), U128(expected_spent));
+                let spent_at_cap = c.get_spent_today(agent_a.clone());
+                let nonce_at_cap = c.get_next_nonce(agent_a.clone());
+                ctx_at(agent_a.as_str(), cur_t);
+                let blocked_day = unwrap_value(c.request_spend(
+                    EVM_DEST.to_string(),
+                    U128(10),
+                    nonce_at_cap,
+                    U128(DEFAULT_MAX_FEE_PER_GAS),
+                    U128(DEFAULT_MAX_FEE_PER_GAS),
+                    ETH_TRANSFER_GAS_LIMIT,
+                    "p11-day-over".to_string(),
+                ));
+                flush_storage(&mut c);
+                prop_assert_eq!(blocked_day.decision, Decision::Blocked);
+                prop_assert_eq!(blocked_day.reason.as_deref(), Some("daily request limit exceeded"));
+                prop_assert_eq!(c.get_spent_today(agent_a.clone()), spent_at_cap);
+                prop_assert_eq!(c.get_next_nonce(agent_a.clone()), nonce_at_cap);
+                prop_assert_eq!(c.get_audit_log_len(), expected_audits);
+
+                if roll_day {
+                    let next_day_t = (T / NANOS_PER_DAY + 1) * NANOS_PER_DAY;
+                    ctx_at(agent_a.as_str(), next_day_t);
+                    accept_and_drop_promise(c.request_spend(
+                        EVM_DEST.to_string(),
+                        U128(10),
+                        nonce_at_cap,
+                        U128(DEFAULT_MAX_FEE_PER_GAS),
+                        U128(DEFAULT_MAX_FEE_PER_GAS),
+                        ETH_TRANSFER_GAS_LIMIT,
+                        "p11-next-day".to_string(),
+                    ));
+                    flush_storage(&mut c);
+                    prop_assert_eq!(c.get_spent_today(agent_a.clone()), U128(cost));
+                }
+            }
+        }
+    }
+
+    // --- P12: Pending deposit encumbrance accounting (INV-18) ---
+    // Tracks three distinct concepts separately:
+    //   1. Spending reservation (`spent_today`)
+    //   2. Pending request count (`pending_sign_count`)
+    //   3. MPC deposit encumbrance (`pending_sign_count * SIGN_DEPOSIT_YOCTO`)
+    proptest! {
+        #[test]
+        fn prop_pending_deposit_encumbrance(
+            actions in prop::collection::vec(0u8..=4, 1..=6),
+            duplicate_callbacks in 0u8..=2,
+        ) {
+            let mut c = fresh_fence_with("owner.near", T, 100, Vec::new());
+            let agent = prop_register_agent(&mut c, ONE_ETH, 10 * ONE_ETH);
+            let cost = 100u128 + DEFAULT_FEE_WEI;
+
+            let mut expected_reserved = 0u128;
+            let mut expected_pending = 0u64;
+            let mut expected_encumbered: Vec<bool> = Vec::new();
+            let mut expected_status: Vec<RequestStatus> = Vec::new();
+
+            // Accept sequential requests first so independent isolation is tested.
+            for (i, _) in actions.iter().enumerate() {
+                accept_and_drop_promise(prop_spend_with_nonce(
+                    &mut c, &agent, EVM_DEST, 100, i as u64, &format!("p12-req-{i}"),
+                ));
+                expected_reserved = expected_reserved.checked_add(cost).unwrap();
+                expected_pending = expected_pending.checked_add(1).unwrap();
+                expected_encumbered.push(true);
+                expected_status.push(RequestStatus::Signing);
+            }
+
+            prop_assert_eq!(c.get_spent_today(agent.clone()), U128(expected_reserved));
+            prop_assert_eq!(c.get_pending_sign_count(), expected_pending);
+
+            // Verify available_near_for_new_sign subtracts exact pending deposit encumbrance.
+            let check_available = |contract: &Contract, pending: u64| {
+                let total = env::account_balance().as_yoctonear();
+                let locked = env::account_locked_balance().as_yoctonear();
+                let storage = u128::from(env::storage_usage())
+                    .saturating_mul(env::storage_byte_cost().as_yoctonear());
+                let dep = u128::from(pending).checked_mul(SIGN_DEPOSIT_YOCTO).unwrap();
+                let expected = total.saturating_sub(locked.saturating_add(storage).saturating_add(dep));
+                contract.available_near_for_new_sign() == expected
+            };
+            prop_assert!(check_available(&c, expected_pending));
+
+            let sig_bytes = near_sdk::serde_json::to_vec(&valid_sig()).unwrap();
+            for (i, &act) in actions.iter().enumerate() {
+                let req_id = i as u64;
+                match act {
+                    0 => {
+                        // Stay Signing: deposit remains encumbered.
+                    }
+                    1 => {
+                        let out = deliver_callback(&mut c, req_id, T + 5, PromiseResult::Successful(sig_bytes.clone()));
+                        prop_assert_eq!(out.decision, Decision::Allowed);
+                        if expected_encumbered[i] {
+                            expected_encumbered[i] = false;
+                            expected_pending = expected_pending.checked_sub(1).unwrap();
+                        }
+                        expected_status[i] = RequestStatus::Signed;
+                        for _ in 0..duplicate_callbacks {
+                            let dup = deliver_callback(&mut c, req_id, T + 10, PromiseResult::Failed);
+                            prop_assert_eq!(dup.decision, Decision::Allowed);
+                        }
+                    }
+                    2 => {
+                        let out = deliver_callback(&mut c, req_id, T + 5, PromiseResult::Failed);
+                        prop_assert_eq!(out.decision, Decision::Blocked);
+                        if expected_encumbered[i] {
+                            expected_encumbered[i] = false;
+                            expected_pending = expected_pending.checked_sub(1).unwrap();
+                        }
+                        expected_status[i] = RequestStatus::SigningAmbiguous;
+                        for _ in 0..duplicate_callbacks {
+                            let dup = deliver_callback(&mut c, req_id, T + 10, PromiseResult::Failed);
+                            prop_assert_eq!(dup.decision, Decision::Blocked);
+                        }
+                    }
+                    3 => {
+                        // Owner mark_signing_ambiguous MUST NOT clear encumbrance or pending count.
+                        ctx_at("owner.near", T + SIGNING_TIMEOUT_NANOS);
+                        prop_assert_eq!(c.mark_signing_ambiguous(req_id), RequestStatus::SigningAmbiguous);
+                        expected_status[i] = RequestStatus::SigningAmbiguous;
+                    }
+                    _ => {
+                        // Owner mark_signing_ambiguous, then late valid callback settles deposit strictly once.
+                        ctx_at("owner.near", T + SIGNING_TIMEOUT_NANOS);
+                        prop_assert_eq!(c.mark_signing_ambiguous(req_id), RequestStatus::SigningAmbiguous);
+                        prop_assert!(c.get_request(req_id).unwrap().mpc_deposit_encumbered);
+                        let out = deliver_callback(
+                            &mut c, req_id, T + SIGNING_TIMEOUT_NANOS + 1, PromiseResult::Successful(sig_bytes.clone()),
+                        );
+                        prop_assert_eq!(out.decision, Decision::Allowed);
+                        if expected_encumbered[i] {
+                            expected_encumbered[i] = false;
+                            expected_pending = expected_pending.checked_sub(1).unwrap();
+                        }
+                        expected_status[i] = RequestStatus::Signed;
+                        for _ in 0..duplicate_callbacks {
+                            let dup = deliver_callback(
+                                &mut c, req_id, T + SIGNING_TIMEOUT_NANOS + 5, PromiseResult::Failed,
+                            );
+                            prop_assert_eq!(dup.decision, Decision::Allowed);
+                        }
+                    }
+                }
+
+                // After every step, verify all three accounting concepts independently.
+                prop_assert_eq!(c.get_spent_today(agent.clone()), U128(expected_reserved));
+                prop_assert_eq!(c.get_pending_sign_count(), expected_pending);
+                prop_assert!(check_available(&c, expected_pending));
+                for j in 0..actions.len() {
+                    let rec = c.get_request(j as u64).unwrap();
+                    prop_assert_eq!(rec.status, expected_status[j]);
+                    prop_assert_eq!(rec.mpc_deposit_encumbered, expected_encumbered[j]);
+                }
+            }
+        }
+    }
+
     // --- Temporary shrinking demonstration (Task 7) ---
     // Deliberately failing assertion to demonstrate proptest counterexample
     // shrinking. REMOVED before final acceptance.
