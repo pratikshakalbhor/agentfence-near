@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 75215389bffb6a298d4b178c97b5d4b6370a26d0a075f956c99df4fdac87f622 # shrinks to id_kind = 0
+cc 69e3e9242577f368aa3837b3ecf7f35b9eebcd90b43faaffd9fdeaf7807d9902 # shrinks to num_proposals = 0
+cc 4937e13696d5c672b4b460c1f08fee535ae636e7f8cef3ee6e4151dc8786e12a # shrinks to amount = 0, max_fee_per_gas = 1
+cc 0db558420a86a913843a0e96182dac51d69ee2b7891659f461765011bc305b17 # shrinks to id_suffix = 0, amount1 = 1, amount2 = 1
+cc 0a3da63dce606a445e1794032cc996fe072016ccb6f77ebfd5e678dee644cc40 # shrinks to amounts = [0], max_fee_per_gas = 1, per_tx_limit = 1, daily_cap = 1

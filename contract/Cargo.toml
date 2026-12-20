@@ -18,3 +18,4 @@ omni-transaction = { version = "0.5", default-features = false, features = ["evm
 
 [dev-dependencies]
 near-sdk = { version = "5", features = ["unit-testing"] }
+proptest = "1.12.0"

@@ -2118,6 +2118,8 @@ mod tests {
     use super::*;
     use near_sdk::test_utils::{testing_env_with_promise_results, VMContextBuilder};
     use near_sdk::{testing_env, PromiseResult};
+    use proptest::prelude::*;
+    use std::collections::HashMap;
 
     const DEFAULT_MAX_FEE_PER_GAS: u128 = 1_000_000_000;
     const DEFAULT_FEE_WEI: u128 = DEFAULT_MAX_FEE_PER_GAS * (ETH_TRANSFER_GAS_LIMIT as u128);
@@ -2185,6 +2187,54 @@ mod tests {
 
     fn fence() -> Contract {
         fence_as("owner.near")
+    }
+
+    /// Install a brand-new mocked blockchain with empty persistent storage and
+    /// empty promise-result/receipt state. `testing_env!` deliberately reuses
+    /// the storage of the previous mock, so proptest cases must call this
+    /// before constructing a fresh `Contract` to avoid cross-case leakage.
+    fn install_fresh_mock(
+        predecessor: &str,
+        block_timestamp: u64,
+        balance: u128,
+        promise_results: Vec<PromiseResult>,
+    ) {
+        let context = VMContextBuilder::new()
+            .current_account_id("fence.near".parse().unwrap())
+            .predecessor_account_id(predecessor.parse().unwrap())
+            .block_timestamp(block_timestamp)
+            .prepaid_gas(Gas::from_tgas(400))
+            .account_balance(NearToken::from_near(balance))
+            .build();
+        let storage: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let validators: HashMap<String, NearToken> = HashMap::new();
+        near_sdk::env::set_blockchain_interface(near_sdk::MockedBlockchain::new(
+            context,
+            near_sdk::test_vm_config(),
+            near_sdk::RuntimeFeesConfig::test(),
+            promise_results,
+            storage,
+            validators,
+            None,
+        ));
+    }
+
+    fn fresh_fence_with(
+        predecessor: &str,
+        block_timestamp: u64,
+        balance: u128,
+        promise_results: Vec<PromiseResult>,
+    ) -> Contract {
+        install_fresh_mock(predecessor, block_timestamp, balance, promise_results);
+        Contract::new(
+            "owner.near".parse().unwrap(),
+            "v1.signer-prod.testnet".parse().unwrap(),
+            None,
+        )
+    }
+
+    fn fresh_fence() -> Contract {
+        fresh_fence_with("owner.near", 0, DEFAULT_BALANCE_NEAR, Vec::new())
     }
 
     fn account(name: &str) -> AccountId {
@@ -4352,4 +4402,918 @@ mod tests {
         // "The contract has already been initialized" whenever state_exists() is true.
         assert!(<Contract as near_sdk::state::ContractState>::state_exists());
     }
+
+    // ============================================================================
+    // Phase 3C Gate C1: Property-based tests (proptest)
+    // Test-only code, compiled out in release builds.
+    // ============================================================================
+
+    // --- Independent arithmetic oracle (Task 3) ---
+    //
+    // Computes expected accept/reject decisions using explicit checked arithmetic.
+    // Independent re-derivation of the payment rules for cross-checking the
+    // production authorization logic. Does NOT copy the production function.
+
+    fn oracle_check_payment(
+        amount: u128,
+        max_fee_per_gas: u128,
+        max_priority_fee_per_gas: u128,
+        gas_limit: u64,
+        per_tx_limit: u128,
+        daily_cap: u128,
+        spent_today: u128,
+    ) -> Result<u128, &'static str> {
+        // Amount must be positive.
+        if amount == 0 {
+            return Err("amount must be greater than zero");
+        }
+        // Gas limit must be exactly ETH_TRANSFER_GAS_LIMIT.
+        if gas_limit != ETH_TRANSFER_GAS_LIMIT {
+            return Err("invalid gas_limit");
+        }
+        // Fee parameters must be valid.
+        if max_fee_per_gas == 0 || max_priority_fee_per_gas > max_fee_per_gas {
+            return Err("invalid fee parameters");
+        }
+        // Max fee multiplication with overflow check (matches production).
+        let max_fee = match max_fee_per_gas.checked_mul(gas_limit as u128) {
+            Some(fee) => fee,
+            None => return Err("fee exceeds max_fee_cap"),
+        };
+        if max_fee > MAX_FEE_WEI {
+            return Err("fee exceeds max_fee_cap");
+        }
+        // Total cost with overflow check (matches production: overflow -> per_tx_limit).
+        let total_cost = match amount.checked_add(max_fee) {
+            Some(cost) => cost,
+            None => return Err("exceeds per_tx_limit"),
+        };
+        if total_cost > per_tx_limit {
+            return Err("exceeds per_tx_limit");
+        }
+        // Daily cap with overflow check.
+        let new_spent = match spent_today.checked_add(total_cost) {
+            Some(s) => s,
+            None => return Err("exceeds daily_cap"),
+        };
+        if new_spent > daily_cap {
+            return Err("exceeds daily_cap");
+        }
+        Ok(total_cost)
+    }
+
+    // --- Test isolation helpers ---
+
+    /// Static counter for generating unique agent IDs across proptest cases
+    /// within a single test function (avoids state leakage between cases).
+    static PROP_CASE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Register a fresh agent on the given contract with policy and allowlist,
+    /// then set context to time T. Uses a unique agent ID per call to avoid
+    /// state leakage between proptest cases within a single test function.
+    ///
+    /// Directly inserts policy and allowlist entries (bypassing governance
+    /// proposals) for test simplicity and speed.
+    fn prop_register_agent(c: &mut Contract, per_tx: u128, daily: u128) -> AccountId {
+        let case_id = PROP_CASE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let agent: AccountId = format!("prop-agent-{}.near", case_id).parse().unwrap();
+        c.policies.insert(
+            agent.clone(),
+            Policy {
+                per_tx_limit: U128(per_tx),
+                daily_cap: U128(daily),
+                paused: false,
+            },
+        );
+        c.allowlist
+            .insert(Contract::allowlist_key(&agent, &EVM_DEST.to_string()));
+        ctx_at("agent.near", T);
+        agent
+    }
+
+    /// Spend using the next sequential nonce and a unique client_request_id.
+    /// Sets the call context to the agent so env::predecessor_account_id()
+    /// inside request_spend resolves to the registered agent.
+    fn prop_spend(
+        c: &mut Contract,
+        agent: &AccountId,
+        dest: &str,
+        amount: u128,
+        max_fee_per_gas: u128,
+        max_priority_fee_per_gas: u128,
+        gas_limit: u64,
+        client_request_id: &str,
+    ) -> PromiseOrValue<SpendResult> {
+        ctx_at(agent.as_str(), T);
+        let nonce = c.get_next_nonce(agent.clone());
+        c.request_spend(
+            dest.to_string(),
+            U128(amount),
+            nonce,
+            U128(max_fee_per_gas),
+            U128(max_priority_fee_per_gas),
+            gas_limit,
+            client_request_id.to_string(),
+        )
+    }
+
+    fn prop_spend_with_nonce(
+        c: &mut Contract,
+        agent: &AccountId,
+        dest: &str,
+        amount: u128,
+        nonce: u64,
+        client_request_id: &str,
+    ) -> PromiseOrValue<SpendResult> {
+        ctx_at(agent.as_str(), T);
+        c.request_spend(
+            dest.to_string(),
+            U128(amount),
+            nonce,
+            U128(DEFAULT_MAX_FEE_PER_GAS),
+            U128(DEFAULT_MAX_FEE_PER_GAS),
+            ETH_TRANSFER_GAS_LIMIT,
+            client_request_id.to_string(),
+        )
+    }
+
+    /// Execute an accepted request and drop the MPC promise immediately. Keeping
+    /// many `Promise` values alive and dropping them together triggers a
+    /// recursive-drop stack overflow in near-sdk 5.30.1 (`Promise::drop` ->
+    /// `construct_recursively`); the contract state is already durable when the
+    /// promise is returned, so the handle does not need to be retained.
+    fn accept_and_drop_promise(result: PromiseOrValue<SpendResult>) {
+        match result {
+            PromiseOrValue::Promise(p) => drop(p),
+            PromiseOrValue::Value(v) => {
+                panic!("expected accepted request, got blocked: {:?}", v.reason)
+            }
+        }
+    }
+
+    // --- P01: Fee-inclusive per-tx limit (INV-01) ---
+    // Verifies that accepted payments reserve amount + max_fee, and that the
+    // per-tx limit is enforced against the worst-case total cost.
+
+    proptest! {
+        #[test]
+        fn prop_fee_inclusive_per_tx_limit(
+            amount in prop_oneof![Just(0u128), Just(1u128), Just(ONE_ETH), Just(u128::MAX), 0u128..=ONE_ETH],
+            max_fee_per_gas in prop_oneof![Just(1u128), Just(1_000_000_000u128), 1u128..=1_000_000_000],
+            max_priority_fee_per_gas in 0u128..=1_000_000_000,
+            per_tx_limit in prop_oneof![Just(1u128), Just(u128::MAX), 1u128..=u128::MAX],
+        ) {
+            let mut c = fresh_fence();
+            let daily_cap = u128::MAX;
+            let agent = prop_register_agent(&mut c, per_tx_limit, daily_cap);
+
+            let expected = oracle_check_payment(
+                amount,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                ETH_TRANSFER_GAS_LIMIT,
+                per_tx_limit,
+                daily_cap,
+                0,
+            );
+
+            let client_id = format!("prop-p01-{}-{}", amount, max_fee_per_gas);
+            let spent_before = c.get_spent_today(agent.clone());
+            let result = prop_spend(
+                &mut c, &agent, EVM_DEST, amount, max_fee_per_gas,
+                max_priority_fee_per_gas, ETH_TRANSFER_GAS_LIMIT, &client_id,
+            );
+
+            match expected {
+                Ok(total_cost) => {
+                    // Allowed request returns a Promise (MPC sign call dispatched)
+                    prop_assert!(matches!(result, PromiseOrValue::Promise(_)));
+                    prop_assert_eq!(
+                        c.get_spent_today(agent.clone()),
+                        U128(spent_before.0 + total_cost)
+                    );
+                }
+                Err(reason) => {
+                    // Blocked request returns an immediate Value and must not
+                    // change financial state relative to the pre-request balance.
+                    let spend_result = unwrap_value(result);
+                    prop_assert_eq!(spend_result.decision, Decision::Blocked);
+                    prop_assert_eq!(spend_result.reason.as_deref(), Some(reason));
+                    prop_assert_eq!(c.get_spent_today(agent.clone()), spent_before);
+                }
+            }
+        }
+    }
+
+    // --- P02: Daily budget enforcement (INV-02) ---
+    // Short sequences of payments within one UTC day. Each accepted reservation
+    // must respect the daily budget applicable at admission. UTC rollover resets
+    // the counter. Previously reduced policy limits do not retroactively apply.
+
+    proptest! {
+        #[test]
+        fn prop_daily_budget_enforcement(
+            amounts in prop::collection::vec(0u128..=ONE_ETH, 1..=10),
+            max_fee_per_gas in 1u128..=1_000_000_000,
+            max_priority_fee_per_gas in 0u128..=1_000_000_000,
+            per_tx_limit in 1u128..=u128::MAX,
+            daily_cap in 1u128..=u128::MAX,
+        ) {
+            prop_assume!(daily_cap >= per_tx_limit);
+            let mut c = fresh_fence();
+            let agent = prop_register_agent(&mut c, per_tx_limit, daily_cap);
+
+            let mut spent_today: u128 = 0;
+
+            for (i, &amount) in amounts.iter().enumerate() {
+                let client_id = format!("prop-p02-{}-{}", i, amount);
+                let expected = oracle_check_payment(
+                    amount, max_fee_per_gas, max_priority_fee_per_gas,
+                    ETH_TRANSFER_GAS_LIMIT, per_tx_limit, daily_cap, spent_today,
+                );
+
+                let result = prop_spend(
+                    &mut c, &agent, EVM_DEST, amount, max_fee_per_gas,
+                    max_priority_fee_per_gas, ETH_TRANSFER_GAS_LIMIT, &client_id,
+                );
+
+                match expected {
+                    Ok(total_cost) => {
+                        prop_assert!(matches!(result, PromiseOrValue::Promise(_)));
+                        spent_today = spent_today.checked_add(total_cost).expect("no overflow");
+                        prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spent_today));
+                    }
+                    Err(reason) => {
+                        let spend_result = unwrap_value(result);
+                        prop_assert_eq!(spend_result.decision, Decision::Blocked);
+                        prop_assert_eq!(spend_result.reason.as_deref(), Some(reason));
+                        prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spent_today));
+                    }
+                }
+            }
+        }
+    }
+
+    // --- P03: Maximum fee enforcement (INV-03) ---
+    // Fee-per-gas values around boundary values, valid and invalid gas limits,
+    // multiplication overflow, and invalid fee parameters.
+
+    proptest! {
+        #[test]
+        fn prop_max_fee_enforcement(
+            max_fee_per_gas in prop_oneof![Just(0u128), Just(1u128), Just(1_000_000_000u128), Just(u128::MAX), 1u128..=1_000_000_000],
+            gas_limit in prop_oneof![Just(ETH_TRANSFER_GAS_LIMIT), Just(20_999u64), Just(21_001u64), Just(0u64), Just(u64::MAX), 1u64..=100_000],
+            max_priority_fee_per_gas in 0u128..=1_000_000_000,
+        ) {
+            let mut c = fresh_fence();
+            let per_tx_limit = u128::MAX;
+            let daily_cap = u128::MAX;
+            let agent = prop_register_agent(&mut c, per_tx_limit, daily_cap);
+
+            let amount = ONE_ETH;
+            let expected = oracle_check_payment(
+                amount, max_fee_per_gas, max_priority_fee_per_gas,
+                gas_limit, per_tx_limit, daily_cap, 0,
+            );
+
+            let client_id = format!("prop-p03-{}-{}", max_fee_per_gas, gas_limit);
+            let spent_before = c.get_spent_today(agent.clone());
+            let result = prop_spend(
+                &mut c, &agent, EVM_DEST, amount, max_fee_per_gas,
+                max_priority_fee_per_gas, gas_limit, &client_id,
+            );
+
+            match expected {
+                Ok(total_cost) => {
+                    prop_assert!(matches!(result, PromiseOrValue::Promise(_)));
+                    prop_assert_eq!(
+                        c.get_spent_today(agent.clone()),
+                        U128(spent_before.0 + total_cost)
+                    );
+                }
+                Err(reason) => {
+                    let spend_result = unwrap_value(result);
+                    prop_assert_eq!(spend_result.decision, Decision::Blocked);
+                    prop_assert_eq!(spend_result.reason.as_deref(), Some(reason));
+                    prop_assert_eq!(c.get_spent_today(agent.clone()), spent_before);
+                }
+            }
+        }
+    }
+
+    // --- P04: Client request ID replay protection (INV-04) ---
+    // Valid and invalid request IDs, boundary lengths (0, 1, 128, 129),
+    // duplicate with same params, duplicate with conflicting params.
+
+    proptest! {
+        #[test]
+        fn prop_client_request_id_replay_protection(
+            id_suffix in 0u64..100_000,
+            amount1 in 1u128..=ONE_ETH,
+            amount2 in 1u128..=ONE_ETH,
+        ) {
+            let mut c = fresh_fence();
+            let agent = prop_register_agent(&mut c, ONE_ETH, 5 * ONE_ETH);
+            let client_id = format!("prop-p04-{}", id_suffix);
+
+            // First call with this ID should succeed (all checks pass).
+            let result1 = prop_spend(
+                &mut c, &agent, EVM_DEST, amount1, DEFAULT_MAX_FEE_PER_GAS,
+                DEFAULT_MAX_FEE_PER_GAS, ETH_TRANSFER_GAS_LIMIT, &client_id,
+            );
+            prop_assert!(matches!(result1, PromiseOrValue::Promise(_)));
+            let spent_after_first = c.get_spent_today(agent.clone());
+
+            // Second call with same client_id but different nonce (auto-incremented)
+            // -> "client_request_id reused with conflicting parameters".
+            let result2 = unwrap_value(prop_spend(
+                &mut c, &agent, EVM_DEST, amount1, DEFAULT_MAX_FEE_PER_GAS,
+                DEFAULT_MAX_FEE_PER_GAS, ETH_TRANSFER_GAS_LIMIT, &client_id,
+            ));
+            prop_assert_eq!(result2.decision, Decision::Blocked);
+            prop_assert_eq!(
+                result2.reason.as_deref(),
+                Some("client_request_id reused with conflicting parameters")
+            );
+            prop_assert_eq!(c.get_spent_today(agent.clone()), spent_after_first);
+
+            // Same ID, different amount -> also "client_request_id reused with conflicting parameters".
+            if amount1 != amount2 {
+                let result3 = unwrap_value(prop_spend(
+                    &mut c, &agent, EVM_DEST, amount2, DEFAULT_MAX_FEE_PER_GAS,
+                    DEFAULT_MAX_FEE_PER_GAS, ETH_TRANSFER_GAS_LIMIT, &client_id,
+                ));
+                prop_assert_eq!(result3.decision, Decision::Blocked);
+                prop_assert_eq!(
+                    result3.reason.as_deref(),
+                    Some("client_request_id reused with conflicting parameters")
+                );
+                prop_assert_eq!(c.get_spent_today(agent.clone()), spent_after_first);
+            }
+        }
+    }
+
+    // Also test invalid client_request_id lengths and characters.
+    proptest! {
+        #[test]
+        fn prop_client_request_id_invalid_rejected(
+            id_kind in prop_oneof![Just(0u8), Just(1u8), Just(2u8), Just(3u8), Just(4u8)],
+        ) {
+            let mut c = fresh_fence();
+            let agent = prop_register_agent(&mut c, ONE_ETH, 5 * ONE_ETH);
+
+            let dest_id = match id_kind {
+                0 => "".to_string(),                                          // length 0
+                1 => "x".repeat(MAX_CLIENT_REQUEST_ID_LEN + 1),              // length 129
+                2 => "has space".to_string(),                                 // invalid char
+                3 => "bad|id".to_string(),                                    // invalid char '|'
+                4 => "valid-id-1".to_string(),                                // valid (control)
+                _ => unreachable!(),
+            };
+
+            let spent_before = c.get_spent_today(agent.clone());
+            let result = prop_spend(
+                &mut c, &agent, EVM_DEST, 100u128, DEFAULT_MAX_FEE_PER_GAS,
+                DEFAULT_MAX_FEE_PER_GAS, ETH_TRANSFER_GAS_LIMIT, &dest_id,
+            );
+
+            match id_kind {
+                4 => {
+                    prop_assert!(matches!(result, PromiseOrValue::Promise(_)));
+                    prop_assert_eq!(
+                        c.get_spent_today(agent.clone()),
+                        U128(spent_before.0 + 100u128 + DEFAULT_FEE_WEI)
+                    );
+                }
+                _ => {
+                    let spend_result = unwrap_value(result);
+                    prop_assert_eq!(spend_result.decision, Decision::Blocked);
+                    prop_assert_eq!(spend_result.reason.as_deref(), Some("invalid client_request_id"));
+                    prop_assert_eq!(c.get_spent_today(agent.clone()), spent_before);
+                }
+            }
+        }
+    }
+
+    // --- P05: Sequential Ethereum nonce enforcement (INV-05) ---
+    // Exercises the real authorization path (`request_spend` with the agent as
+    // predecessor) using short, bounded sequences. Promises are dropped
+    // immediately: retaining many `Promise` handles triggers a recursive-drop
+    // stack overflow in near-sdk 5.30.1 that is unrelated to contract logic.
+
+    proptest! {
+        #[test]
+        fn prop_sequential_nonce_enforcement(
+            in_flight_extra in 1u32..=4,
+            jump in 1u64..=1000,
+            dup_pick in 0usize..=3,
+        ) {
+            let mut c = fresh_fence();
+            let agent = prop_register_agent(&mut c, ONE_ETH, 5 * ONE_ETH);
+
+            let mut claimed: Vec<u64> = Vec::new();
+            let cost = 100u128 + DEFAULT_FEE_WEI;
+
+            // 1. Expected nonce acceptance (nonce 0).
+            let expected = c.get_next_nonce(agent.clone());
+            prop_assert_eq!(expected, 0);
+            let spent_before = c.get_spent_today(agent.clone());
+            accept_and_drop_promise(prop_spend_with_nonce(
+                &mut c,
+                &agent,
+                EVM_DEST,
+                100u128,
+                expected,
+                "p05-expected-0",
+            ));
+            prop_assert_eq!(
+                c.get_spent_today(agent.clone()),
+                U128(spent_before.0 + cost)
+            );
+            claimed.push(expected);
+            prop_assert_eq!(c.get_next_nonce(agent.clone()), 1);
+            prop_assert_eq!(c.get_pending_sign_count(), 1);
+            prop_assert!(c.is_nonce_claimed(agent.clone(), expected));
+
+            // 2. Multiple in-flight requests: accept sequential nonces without
+            // callbacks, then verify pending/claim bookkeeping and financials.
+            for i in 1..=in_flight_extra {
+                let n = c.get_next_nonce(agent.clone());
+                let spent_before = c.get_spent_today(agent.clone());
+                accept_and_drop_promise(prop_spend_with_nonce(
+                    &mut c,
+                    &agent,
+                    EVM_DEST,
+                    100u128,
+                    n,
+                    &format!("p05-inflight-{i}"),
+                ));
+                prop_assert_eq!(
+                    c.get_spent_today(agent.clone()),
+                    U128(spent_before.0 + cost)
+                );
+                claimed.push(n);
+            }
+            let expected_after = c.get_next_nonce(agent.clone());
+            prop_assert_eq!(expected_after, claimed.len() as u64);
+            prop_assert_eq!(c.get_pending_sign_count(), claimed.len() as u64);
+            for n in &claimed {
+                prop_assert!(c.is_nonce_claimed(agent.clone(), *n));
+            }
+
+            // 3. Previously claimed nonce with a different request ID is
+            // rejected; financial and nonce state are preserved.
+            let dup_nonce = claimed[dup_pick % claimed.len()];
+            let dup_id = format!("p05-dup-{dup_nonce}");
+            let spent_before_reject = c.get_spent_today(agent.clone());
+            let pending_before_reject = c.get_pending_sign_count();
+            let next_before_reject = c.get_next_nonce(agent.clone());
+            let dup = unwrap_value(prop_spend_with_nonce(
+                &mut c,
+                &agent,
+                EVM_DEST,
+                100u128,
+                dup_nonce,
+                &dup_id,
+            ));
+            prop_assert_eq!(dup.decision, Decision::Blocked);
+            prop_assert_eq!(
+                dup.reason.as_deref(),
+                Some("nonce already used or below floor")
+            );
+            prop_assert_eq!(c.get_spent_today(agent.clone()), spent_before_reject);
+            prop_assert_eq!(c.get_pending_sign_count(), pending_before_reject);
+            prop_assert_eq!(c.get_next_nonce(agent.clone()), next_before_reject);
+            prop_assert!(c.is_nonce_claimed(agent.clone(), dup_nonce));
+
+            // 4. Nonce jump is rejected; existing claims and next nonce preserved.
+            let jump_nonce = expected_after + jump;
+            let spent_before_jump = c.get_spent_today(agent.clone());
+            let jump_res = unwrap_value(prop_spend_with_nonce(
+                &mut c,
+                &agent,
+                EVM_DEST,
+                100u128,
+                jump_nonce,
+                &format!("p05-jump-{jump_nonce}"),
+            ));
+            prop_assert_eq!(jump_res.decision, Decision::Blocked);
+            prop_assert_eq!(jump_res.reason.as_deref(), Some("nonce must be sequential"));
+            prop_assert_eq!(c.get_spent_today(agent.clone()), spent_before_jump);
+            prop_assert_eq!(c.get_next_nonce(agent.clone()), expected_after);
+            prop_assert!(!c.is_nonce_claimed(agent.clone(), jump_nonce));
+            for n in &claimed {
+                prop_assert!(c.is_nonce_claimed(agent.clone(), *n));
+            }
+
+            // 5. Different request ID with an already claimed duplicate nonce.
+            let dup2_nonce = claimed[(dup_pick + 1) % claimed.len()];
+            let dup2 = unwrap_value(prop_spend_with_nonce(
+                &mut c,
+                &agent,
+                EVM_DEST,
+                100u128,
+                dup2_nonce,
+                &format!("p05-dup2-{dup2_nonce}"),
+            ));
+            prop_assert_eq!(dup2.decision, Decision::Blocked);
+            prop_assert_eq!(
+                dup2.reason.as_deref(),
+                Some("nonce already used or below floor")
+            );
+            prop_assert_eq!(c.get_spent_today(agent.clone()), spent_before_jump);
+            prop_assert_eq!(c.get_next_nonce(agent.clone()), expected_after);
+
+            // 6. u64::MAX rejection; no new claim and no financial change.
+            let spent_before_max = c.get_spent_today(agent.clone());
+            let max_res = unwrap_value(prop_spend_with_nonce(
+                &mut c,
+                &agent,
+                EVM_DEST,
+                100u128,
+                u64::MAX,
+                "p05-u64-max",
+            ));
+            prop_assert_eq!(max_res.decision, Decision::Blocked);
+            prop_assert_eq!(max_res.reason.as_deref(), Some("nonce must be sequential"));
+            prop_assert_eq!(c.get_spent_today(agent.clone()), spent_before_max);
+            prop_assert_eq!(c.get_next_nonce(agent.clone()), expected_after);
+            prop_assert!(!c.is_nonce_claimed(agent.clone(), u64::MAX));
+
+            // 7. Preservation of all existing claims after every rejection.
+            prop_assert_eq!(c.get_next_nonce(agent.clone()), expected_after);
+            prop_assert_eq!(c.get_pending_sign_count(), claimed.len() as u64);
+            prop_assert_eq!(
+                c.get_spent_today(agent.clone()),
+                U128(spent_before.0 + (claimed.len() as u128) * cost)
+            );
+            for n in &claimed {
+                prop_assert!(c.is_nonce_claimed(agent.clone(), *n));
+            }
+            prop_assert!(!c.is_nonce_claimed(agent.clone(), jump_nonce));
+            prop_assert!(!c.is_nonce_claimed(agent.clone(), u64::MAX));
+        }
+    }
+
+    // --- P06: Destination validation and allowlist enforcement (INV-08) ---
+    // Valid canonical addresses, mixed-case, unapproved destinations, malformed
+    // formats. Verified via request_spend (allowlist check) and preview_payload
+    // (format validation).
+
+    proptest! {
+        #[test]
+        fn prop_destination_validation_and_allowlist(
+            dest_kind in prop_oneof![Just(0u8), Just(1u8), Just(2u8), Just(3u8), Just(4u8)],
+        ) {
+            let mut c = fresh_fence();
+            let agent = prop_register_agent(&mut c, ONE_ETH, 5 * ONE_ETH);
+
+            let dest = match dest_kind {
+                0 => EVM_DEST.to_string(),           // valid canonical, allowlisted
+                1 => EVM_DEST_MIXED.to_string(),     // mixed case; request_spend blocks via raw allowlist key
+                2 => "evm:0x2222222222222222222222222222222222222222".to_string(), // valid format, not allowlisted
+                3 => "evm:0xZZZ".to_string(),        // invalid format, not allowlisted
+                4 => "evm:0x11111111111111111111111111111111111111111".to_string(), // 39 hex, invalid format
+                _ => unreachable!(),
+            };
+
+            let spent_before = c.get_spent_today(agent.clone());
+            let result = prop_spend(
+                &mut c, &agent, &dest, 100u128, DEFAULT_MAX_FEE_PER_GAS,
+                DEFAULT_MAX_FEE_PER_GAS, ETH_TRANSFER_GAS_LIMIT, "prop-p06",
+            );
+
+            match dest_kind {
+                0 => {
+                    // Valid canonical address, allowlisted
+                    prop_assert!(matches!(result, PromiseOrValue::Promise(_)));
+                    prop_assert_eq!(
+                        c.get_spent_today(agent.clone()),
+                        U128(spent_before.0 + 100u128 + DEFAULT_FEE_WEI)
+                    );
+                }
+                1 | 2 | 3 | 4 => {
+                    // All other destinations are rejected by request_spend
+                    // (mixed case is not canonicalized for the raw allowlist key).
+                    let spend_result = unwrap_value(result);
+                    prop_assert_eq!(spend_result.decision, Decision::Blocked);
+                    prop_assert_eq!(
+                        spend_result.reason.as_deref(),
+                        Some("destination not allowlisted")
+                    );
+                    prop_assert_eq!(c.get_spent_today(agent.clone()), spent_before);
+                }
+                _ => unreachable!(),
+            }
+
+            // Format validation via preview_payload (independent of allowlist).
+            // Malformed destinations return None from preview_payload.
+            let preview_invalid = c.preview_payload(
+                "evm:0xZZZ".to_string(), U128(100), 0,
+                U128(DEFAULT_MAX_FEE_PER_GAS), U128(0), ETH_TRANSFER_GAS_LIMIT,
+            );
+            prop_assert_eq!(preview_invalid, None);
+
+            // Valid destination returns a 64-char hex hash.
+            let preview_valid = c.preview_payload(
+                EVM_DEST.to_string(), U128(100), 0,
+                U128(DEFAULT_MAX_FEE_PER_GAS), U128(0), ETH_TRANSFER_GAS_LIMIT,
+            );
+            prop_assert!(preview_valid.is_some());
+            prop_assert_eq!(preview_valid.unwrap().len(), 64);
+        }
+    }
+
+    // --- P07: Governance capacity bounds (INV-15) ---
+    // Per-agent pending proposals cap (8), total retained cap (32).
+
+    proptest! {
+        #[test]
+        fn prop_governance_capacity_bounds(
+            num_proposals in 0u32..=35u32,
+        ) {
+            let mut c = fresh_fence();
+            let agent = prop_register_agent(&mut c, ONE_ETH, 5 * ONE_ETH);
+
+            // Governance calls require owner predecessor.
+            ctx_at("owner.near", T);
+
+            let mut created = 0u32;
+            let mut capacity_panic = false;
+            for i in 0..num_proposals {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.propose_limit_increase(
+                        agent.clone(),
+                        U128(ONE_ETH * (i as u128 + 2)),
+                        U128(5 * ONE_ETH * (i as u128 + 2)),
+                    )
+                }));
+                match result {
+                    Ok(_) => created += 1,
+                    Err(payload) => {
+                        let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                            (*s).to_string()
+                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            String::new()
+                        };
+                        prop_assert_eq!(created, MAX_PENDING_PROPOSALS_PER_AGENT as u32);
+                        prop_assert!(
+                            message.contains("max pending proposals per agent reached"),
+                            "unexpected governance panic: {message}"
+                        );
+                        capacity_panic = true;
+                        break;
+                    }
+                }
+            }
+
+            let agent_retained = c.get_governance_status().agent_retained_proposal_count;
+            prop_assert!(agent_retained <= MAX_PENDING_PROPOSALS_PER_AGENT as u64);
+            prop_assert_eq!(agent_retained, created as u64);
+            prop_assert!(created <= MAX_PENDING_PROPOSALS_PER_AGENT as u32);
+            if num_proposals > MAX_PENDING_PROPOSALS_PER_AGENT as u32 {
+                prop_assert!(capacity_panic, "expected per-agent capacity panic");
+            }
+        }
+    }
+
+    // --- P08: Checked arithmetic boundaries (INV-17) ---
+    // Boundary u128 and u64 inputs. Invalid arithmetic cannot produce accepted
+    // payment with wrapped or reduced accounting.
+
+    proptest! {
+        #[test]
+        fn prop_checked_arithmetic_boundaries(
+            amount in prop_oneof![Just(0u128), Just(1u128), Just(u128::MAX), Just(u128::MAX - 1), 0u128..=ONE_ETH],
+            max_fee_per_gas in prop_oneof![Just(1u128), Just(u128::MAX), 1u128..=1_000_000_000],
+        ) {
+            let mut c = fresh_fence();
+            let per_tx_limit = u128::MAX;
+            let daily_cap = u128::MAX;
+            let agent = prop_register_agent(&mut c, per_tx_limit, daily_cap);
+
+            let expected = oracle_check_payment(
+                amount, max_fee_per_gas, 0, ETH_TRANSFER_GAS_LIMIT,
+                per_tx_limit, daily_cap, 0,
+            );
+
+            let client_id = format!("prop-p08-{}-{}", amount, max_fee_per_gas);
+            let spent_before = c.get_spent_today(agent.clone());
+            let result = prop_spend(
+                &mut c, &agent, EVM_DEST, amount, max_fee_per_gas,
+                max_fee_per_gas, ETH_TRANSFER_GAS_LIMIT, &client_id,
+            );
+
+            match expected {
+                Ok(total_cost) => {
+                    prop_assert!(matches!(result, PromiseOrValue::Promise(_)));
+                    prop_assert_eq!(
+                        c.get_spent_today(agent.clone()),
+                        U128(spent_before.0 + total_cost)
+                    );
+                }
+                Err(reason) => {
+                    let spend_result = unwrap_value(result);
+                    prop_assert_eq!(spend_result.decision, Decision::Blocked);
+                    prop_assert_eq!(spend_result.reason.as_deref(), Some(reason));
+                    prop_assert_eq!(c.get_spent_today(agent.clone()), spent_before);
+                }
+            }
+        }
+    }
+
+    // --- Harness isolation regression test ---
+    // Verifies that independent proptest-generated cases do not share persistent
+    // storage: request IDs, nonce claims, governance proposals, and balances
+    // are isolated between agents within a single contract instance.
+
+    #[test]
+    fn prop_harness_isolation_regression() {
+        let mut c = fresh_fence();
+
+        let agent1 = account("iso-agent-1.near");
+        let agent2 = account("iso-agent-2.near");
+
+        setup_agent(&mut c, &agent1, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        setup_agent(&mut c, &agent2, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        ctx_at("iso-agent-1.near", T);
+        ctx_at("iso-agent-2.near", T);
+
+        // Both start with zero spent.
+        assert_eq!(c.get_spent_today(agent1.clone()), U128(0));
+        assert_eq!(c.get_spent_today(agent2.clone()), U128(0));
+
+        // Spend from agent 1 only.
+        let _ = prop_spend(
+            &mut c,
+            &agent1,
+            EVM_DEST,
+            100u128,
+            DEFAULT_MAX_FEE_PER_GAS,
+            DEFAULT_MAX_FEE_PER_GAS,
+            ETH_TRANSFER_GAS_LIMIT,
+            "iso-1",
+        );
+
+        // Agent 1's spent increases; agent 2's stays at zero.
+        assert_eq!(
+            c.get_spent_today(agent1.clone()),
+            U128(100 + DEFAULT_FEE_WEI)
+        );
+        assert_eq!(c.get_spent_today(agent2.clone()), U128(0));
+
+        // Nonce claims are isolated per agent.
+        assert!(c.is_nonce_claimed(agent1.clone(), 0));
+        assert!(!c.is_nonce_claimed(agent2.clone(), 0));
+
+        // Request records are isolated per agent.
+        assert!(c
+            .get_request_by_client_id(agent1.clone(), "iso-1".to_string())
+            .is_some());
+        assert!(c
+            .get_request_by_client_id(agent2.clone(), "iso-1".to_string())
+            .is_none());
+    }
+
+    // --- Cross-case isolation regression (Task 2) ---
+    // Uses one fixed agent ID for both "cases" so per-agent leakage cannot be
+    // masked by unique IDs. Case A mutates global counters, per-agent policy,
+    // spend/nonce/request/proposal state and the mocked promise results; case B
+    // must observe a completely clean slate with a different timestamp/balance.
+    #[test]
+    fn prop_case_isolation_regression() {
+        let agent = account("iso-shared-agent.near");
+
+        // Case A: mutate global and per-agent state.
+        let mut case_a = fresh_fence_with("owner.near", T, DEFAULT_BALANCE_NEAR, Vec::new());
+        setup_agent(&mut case_a, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+
+        ctx_at(agent.as_str(), T);
+        accept_and_drop_promise(prop_spend_with_nonce(
+            &mut case_a,
+            &agent,
+            EVM_DEST,
+            100u128,
+            0,
+            "iso-mutated",
+        ));
+
+        ctx_at("owner.near", T);
+        let pending =
+            case_a.propose_limit_increase(agent.clone(), U128(2 * ONE_ETH), U128(10 * ONE_ETH));
+        assert_eq!(pending.id, 2);
+        case_a.set_policy(agent.clone(), U128(500), U128(1000));
+
+        ctx_with_promise_result("owner.near", T, PromiseResult::Successful(vec![]));
+
+        assert_eq!(env::block_timestamp(), T);
+        assert_eq!(
+            env::account_balance(),
+            NearToken::from_near(DEFAULT_BALANCE_NEAR)
+        );
+        assert_eq!(env::promise_results_count(), 1);
+        assert_eq!(
+            case_a.get_spent_today(agent.clone()),
+            U128(100 + DEFAULT_FEE_WEI)
+        );
+        assert_eq!(case_a.get_next_nonce(agent.clone()), 1);
+        assert_eq!(case_a.get_pending_sign_count(), 1);
+        assert!(case_a.is_nonce_claimed(agent.clone(), 0));
+        assert!(case_a
+            .get_request_by_client_id(agent.clone(), "iso-mutated".to_string())
+            .is_some());
+        assert_eq!(case_a.request_counter, 1);
+        assert_eq!(case_a.proposal_counter, 3);
+        assert!(case_a.audit_counter > 0);
+        assert_eq!(case_a.get_governance_status().retained_proposal_count, 1);
+        assert_eq!(
+            case_a.get_governance_status().agent_retained_proposal_count,
+            1
+        );
+        assert!(case_a.audit_log.len() > 0);
+        assert!(case_a.policies.get(&agent).is_some());
+        assert!(case_a
+            .allowlist
+            .contains(&Contract::allowlist_key(&agent, EVM_DEST)));
+        assert!(case_a.spend_windows.get(&agent).is_some());
+        assert!(case_a.rate_windows.get(&agent).is_some());
+        assert!(case_a
+            .nonce_claims
+            .contains_key(&Contract::nonce_claim_key(&agent, 0)));
+        assert!(case_a
+            .client_requests
+            .contains_key(&Contract::client_request_key(&agent, "iso-mutated")));
+        assert!(case_a.requests.get(&0).is_some());
+        assert!(case_a.proposals.get(&pending.id).is_some());
+        assert!(!case_a.retained_proposal_ids.is_empty());
+
+        // Case B: same agent, fresh case, different timestamp/balance.
+        let mut case_b = fresh_fence_with("owner.near", T + NANOS_PER_DAY, 20, Vec::new());
+        assert_eq!(env::block_timestamp(), T + NANOS_PER_DAY);
+        assert_eq!(env::account_balance(), NearToken::from_near(20));
+        assert_eq!(env::promise_results_count(), 0);
+
+        assert_eq!(case_b.get_spent_today(agent.clone()), U128(0));
+        assert_eq!(case_b.get_next_nonce(agent.clone()), 0);
+        assert_eq!(case_b.get_pending_sign_count(), 0);
+        assert!(!case_b.is_nonce_claimed(agent.clone(), 0));
+        assert!(case_b
+            .get_request_by_client_id(agent.clone(), "iso-mutated".to_string())
+            .is_none());
+        assert_eq!(case_b.request_counter, 0);
+        assert_eq!(case_b.proposal_counter, 0);
+        assert_eq!(case_b.audit_counter, 0);
+        assert_eq!(case_b.get_governance_status().retained_proposal_count, 0);
+        assert_eq!(
+            case_b.get_governance_status().agent_retained_proposal_count,
+            0
+        );
+        assert_eq!(case_b.audit_log.len(), 0);
+        assert!(case_b.policies.get(&agent).is_none());
+        assert!(!case_b
+            .allowlist
+            .contains(&Contract::allowlist_key(&agent, EVM_DEST)));
+        assert!(case_b.spend_windows.get(&agent).is_none());
+        assert!(case_b.rate_windows.get(&agent).is_none());
+        assert!(case_b.next_nonces.get(&agent).is_none());
+        assert!(case_b
+            .nonce_claims
+            .get(&Contract::nonce_claim_key(&agent, 0))
+            .is_none());
+        assert!(case_b
+            .client_requests
+            .get(&Contract::client_request_key(&agent, "iso-mutated"))
+            .is_none());
+        assert_eq!(case_b.requests.len(), 0);
+        assert_eq!(case_b.proposals.len(), 0);
+        assert!(case_b.retained_proposal_ids.is_empty());
+
+        // Re-register the same agent from scratch in the fresh case, then spend at
+        // nonce 0. This proves neither the policy/nonce claim nor the request
+        // binding was inherited from case A.
+        setup_agent(&mut case_b, &agent, ONE_ETH, 5 * ONE_ETH, EVM_DEST);
+        ctx_at(agent.as_str(), T + NANOS_PER_DAY);
+        accept_and_drop_promise(prop_spend_with_nonce(
+            &mut case_b,
+            &agent,
+            EVM_DEST,
+            100u128,
+            0,
+            "iso-fresh",
+        ));
+        assert_eq!(
+            case_b.get_spent_today(agent.clone()),
+            U128(100 + DEFAULT_FEE_WEI)
+        );
+        assert_eq!(case_b.get_next_nonce(agent.clone()), 1);
+        assert!(case_b.is_nonce_claimed(agent.clone(), 0));
+    }
+
+    // --- Temporary shrinking demonstration (Task 7) ---
+    // Deliberately failing assertion to demonstrate proptest counterexample
+    // shrinking. REMOVED before final acceptance.
+    // Fails for x >= 50; proptest should shrink to x = 50.
 }

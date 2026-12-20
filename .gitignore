@@ -40,3 +40,5 @@ Thumbs.db
 
 # Temp fixtures
 .tmp-*
+
+!contract/Cargo.lock
