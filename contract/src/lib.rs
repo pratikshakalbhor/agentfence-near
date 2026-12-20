@@ -528,18 +528,82 @@ impl Contract {
         }
     }
 
-    /// Validate that a decoded MPC signature contains non-empty valid hex fields
-    /// and a recovery_id in `{0, 1}`.
+    /// Validate the structural encoding of a decoded MPC signature.
+    ///
+    /// This is intentionally dependency-free and SDK-compatible:
+    /// - compressed point: exactly `02|03` + 64 ASCII hex chars (any case);
+    /// - scalar `s`: 1..=64 ASCII hex chars (leading zeroes may be omitted);
+    /// - both `r` (point x-coordinate) and `s` must lie in `[1, n-1]` for
+    ///   secp256k1 group order `n`;
+    /// - `recovery_id ∈ {0, 1}`.
+    ///
+    /// Point-prefix parity is deliberately **not** required to agree with
+    /// `recovery_id`, and high-S is accepted, preserving existing MPC/SDK
+    /// compatibility (the SDK validates again and low-S normalizes).
     fn is_valid_sign_result(sig: &SignResult) -> bool {
-        (sig.recovery_id == 0 || sig.recovery_id == 1)
-            && !sig.big_r.affine_point.is_empty()
-            && sig
-                .big_r
-                .affine_point
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit())
-            && !sig.s.scalar.is_empty()
-            && sig.s.scalar.bytes().all(|b| b.is_ascii_hexdigit())
+        const SECP256K1_N: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c,
+            0xd0, 0x36, 0x41, 0x41,
+        ];
+
+        fn hex_nibble(b: u8) -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        }
+
+        fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
+            if hex.is_empty() || hex.len() > 64 {
+                return None;
+            }
+            let mut padded = String::with_capacity(64);
+            for _ in hex.len()..64 {
+                padded.push('0');
+            }
+            padded.push_str(hex);
+            let bytes = padded.as_bytes();
+            let mut out = [0u8; 32];
+            for i in 0..32 {
+                let hi = hex_nibble(bytes[2 * i])?;
+                let lo = hex_nibble(bytes[2 * i + 1])?;
+                out[i] = (hi << 4) | lo;
+            }
+            Some(out)
+        }
+
+        fn in_scalar_range(value: &[u8; 32]) -> bool {
+            value.iter().any(|&b| b != 0) && *value < SECP256K1_N
+        }
+
+        if sig.recovery_id != 0 && sig.recovery_id != 1 {
+            return false;
+        }
+
+        let point = sig.big_r.affine_point.as_bytes();
+        if point.len() != 66 || (point[0] != b'0' || (point[1] != b'2' && point[1] != b'3')) {
+            return false;
+        }
+        let point_hex = match std::str::from_utf8(&point[2..]) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let r = match parse_hex_32(point_hex) {
+            Some(v) => v,
+            None => return false,
+        };
+        if !in_scalar_range(&r) {
+            return false;
+        }
+
+        let s = match parse_hex_32(&sig.s.scalar) {
+            Some(v) => v,
+            None => return false,
+        };
+        in_scalar_range(&s)
     }
 
     /// Canonical parameter fingerprint used to bind a `client_request_id` to
@@ -2319,6 +2383,115 @@ mod tests {
             },
             recovery_id: 1,
         }
+    }
+
+    #[test]
+    fn structural_signature_validation_boundaries_and_encoding_variants() {
+        let n_hex = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
+        let n_minus_1 = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140";
+
+        let with_point = |affine_point: &str| SignResult {
+            big_r: audit::AffinePoint {
+                affine_point: affine_point.to_string(),
+            },
+            ..valid_sig()
+        };
+        let with_scalar = |scalar: &str| SignResult {
+            s: audit::Scalar {
+                scalar: scalar.to_string(),
+            },
+            ..valid_sig()
+        };
+
+        // Valid fixture, uppercase hex, and short scalar encodings.
+        assert!(Contract::is_valid_sign_result(&valid_sig()));
+        assert!(Contract::is_valid_sign_result(&with_point(
+            "03CFA6FA7AE95777205BC042299689B3D1CEB215E648363A5C10BE38FE89165DDE"
+        )));
+        assert!(Contract::is_valid_sign_result(&with_scalar("1")));
+        assert!(Contract::is_valid_sign_result(&with_scalar("00FF")));
+        assert!(Contract::is_valid_sign_result(&with_scalar(n_minus_1)));
+
+        // Point-prefix parity is intentionally not tied to recovery_id: the
+        // existing fixture already exercises 02 with recovery_id=1.
+        assert_eq!(valid_sig().big_r.affine_point.as_bytes()[1], b'2');
+        assert_eq!(valid_sig().recovery_id, 1);
+
+        // Point encoding failures.
+        assert!(!Contract::is_valid_sign_result(&with_point("")));
+        assert!(!Contract::is_valid_sign_result(&with_point(
+            "02cfa6fa7ae95777205bc042299689b3d1ceb215e648363a5c10be38fe89165dd"
+        )));
+        assert!(!Contract::is_valid_sign_result(&with_point(
+            "02cfa6fa7ae95777205bc042299689b3d1ceb215e648363a5c10be38fe89165ddee"
+        )));
+        assert!(!Contract::is_valid_sign_result(&with_point(
+            "04cfa6fa7ae95777205bc042299689b3d1ceb215e648363a5c10be38fe89165dde"
+        )));
+        assert!(!Contract::is_valid_sign_result(&with_point(
+            "02zfa6fa7ae95777205bc042299689b3d1ceb215e648363a5c10be38fe89165dde"
+        )));
+        assert!(!Contract::is_valid_sign_result(&with_point(
+            "02ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        )));
+
+        // r boundaries: zero and n are rejected; n-1 is structurally valid.
+        assert!(!Contract::is_valid_sign_result(&with_point(
+            "020000000000000000000000000000000000000000000000000000000000000000"
+        )));
+        assert!(!Contract::is_valid_sign_result(&with_point(&format!(
+            "02{n_hex}"
+        ))));
+        assert!(Contract::is_valid_sign_result(&with_point(&format!(
+            "03{n_minus_1}"
+        ))));
+
+        // Scalar encoding and range failures.
+        assert!(!Contract::is_valid_sign_result(&with_scalar("")));
+        assert!(!Contract::is_valid_sign_result(&with_scalar("0")));
+        assert!(!Contract::is_valid_sign_result(&with_scalar("00")));
+        assert!(!Contract::is_valid_sign_result(&with_scalar(n_hex)));
+        assert!(!Contract::is_valid_sign_result(&with_scalar("gg")));
+        assert!(!Contract::is_valid_sign_result(&with_scalar("0x12")));
+        assert!(!Contract::is_valid_sign_result(&with_scalar(
+            "11111111111111111111111111111111111111111111111111111111111111111"
+        )));
+
+        // Recovery identifier failures.
+        let mut bad_recovery = valid_sig();
+        bad_recovery.recovery_id = 2;
+        assert!(!Contract::is_valid_sign_result(&bad_recovery));
+    }
+
+    #[test]
+    fn structurally_invalid_signature_uses_ambiguous_callback_without_refund_or_nonce_release() {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
+
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "struct-amb-0"));
+
+        let mut invalid = valid_sig();
+        invalid.recovery_id = 2;
+        let bytes = near_sdk::serde_json::to_vec(&invalid).unwrap();
+        let out = deliver_callback(&mut c, 0, T, PromiseResult::Successful(bytes));
+
+        assert_eq!(out.decision, Decision::Blocked);
+        assert_eq!(
+            out.reason.as_deref(),
+            Some("MPC response malformed or invalid; reservation and nonce kept locked")
+        );
+        let record = c.get_request(0).unwrap();
+        assert_eq!(record.status, RequestStatus::SigningAmbiguous);
+        assert!(!record.refunded);
+        assert_eq!(record.signature, None);
+        assert!(c.is_nonce_claimed(agent.clone(), 0));
+        assert_eq!(
+            c.get_spent_today(agent.clone()),
+            U128(100 + DEFAULT_FEE_WEI)
+        );
+        assert_eq!(c.get_pending_sign_count(), 0);
     }
 
     fn deliver_callback(
