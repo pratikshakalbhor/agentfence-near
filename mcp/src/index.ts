@@ -10,7 +10,14 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
-import { AgentFence, formatBroadcastObservation } from 'agentfence-sdk';
+import {
+  AgentFence,
+  defaultIntentDbPath,
+  formatBroadcastObservation,
+  loadPaymentGrantRegistryFile,
+  resolveAndVerifyGrant,
+  type PaymentGrantRegistry,
+} from 'agentfence-sdk';
 
 const ALLOW_BROADCAST = process.argv.includes('--allow-broadcast');
 
@@ -27,6 +34,24 @@ interface Config {
   agentKeyFile: string;
   evmRpcUrl?: string;
   nearRpcUrls?: string[];
+  submissionRpcUrl?: string;
+  intentDbPath?: string;
+  grantRegistryFile?: string;
+  grantRegistry: PaymentGrantRegistry;
+}
+
+function loadGrantRegistry(env: NodeJS.ProcessEnv): PaymentGrantRegistry {
+  // F01: Bare ID-only authorization is explicitly rejected.
+  if (env.TRUSTED_INTENT_IDS && !env.INTENT_REGISTRY_FILE) {
+    throw new Error(
+      'TRUSTED_INTENT_IDS (ID-only authorization) is disabled in Phase 3B.1. ' +
+        'Provide INTENT_REGISTRY_FILE containing structured payment grants with mandatory max_fee_wei.',
+    );
+  }
+  if (!env.INTENT_REGISTRY_FILE) {
+    return new Map();
+  }
+  return loadPaymentGrantRegistryFile(env.INTENT_REGISTRY_FILE);
 }
 
 function requireEnvValue(env: NodeJS.ProcessEnv, name: string): string {
@@ -59,6 +84,10 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     agentKeyFile,
     evmRpcUrl: env.SEPOLIA_RPC_URL || undefined,
     ...(nearRpcUrls.length ? { nearRpcUrls } : {}),
+    ...(env.NEAR_SUBMISSION_RPC_URL ? { submissionRpcUrl: env.NEAR_SUBMISSION_RPC_URL } : {}),
+    intentDbPath: env.AGENTFENCE_INTENT_DB || defaultIntentDbPath(),
+    ...(env.INTENT_REGISTRY_FILE ? { grantRegistryFile: env.INTENT_REGISTRY_FILE } : {}),
+    grantRegistry: loadGrantRegistry(env),
   };
 }
 
@@ -81,6 +110,11 @@ export function makeFence(config: Config): AgentFence {
     agentKeyFile: config.agentKeyFile,
     evmRpcUrl: config.evmRpcUrl,
     ...(config.nearRpcUrls ? { nearRpcUrls: config.nearRpcUrls } : {}),
+    ...(config.submissionRpcUrl ? { submissionRpcUrl: config.submissionRpcUrl } : {}),
+    intentDbPath: config.intentDbPath ?? defaultIntentDbPath(),
+    ...(config.grantRegistryFile ? { grantRegistryFile: config.grantRegistryFile } : {}),
+    ...(config.grantRegistryFile ? {} : { grantRegistry: config.grantRegistry }),
+    requireGrant: true,
   });
 }
 
@@ -99,23 +133,42 @@ const clientRequestIdSchema = z
     'client_request_id must match ^[A-Za-z0-9._:-]{1,128}$',
   );
 
+const intentIdSchema = z
+  .string()
+  .regex(
+    /^[A-Za-z0-9._:/-]{1,128}$/,
+    'intent_id must match ^[A-Za-z0-9._:/-]{1,128}$',
+  );
+
 export interface McpDeps {
   allowBroadcast: boolean;
   fence: AgentFence;
+  /** Structured host/operator-issued payment grants (F01). LLM cannot create/modify. */
+  grantRegistry?: PaymentGrantRegistry;
+  /** Optional path to grant registry file reloaded on every `pay` invocation (F01). */
+  grantRegistryFile?: string;
+  network?: string;
+  contractAccount?: string;
+  agentAccount?: string;
 }
 
 export function registerTools(
   server: McpServer,
   deps: McpDeps,
 ): void {
-  const { fence, allowBroadcast } = deps;
+  const { fence, allowBroadcast, grantRegistry } = deps;
+  const grantScope = {
+    network: deps.network ?? 'testnet',
+    contractAccount: deps.contractAccount ?? (fence as any)?.opts?.contractAccount ?? '',
+    agentAccount: deps.agentAccount ?? (fence as any)?.opts?.agentAccount ?? '',
+  };
 
   server.registerTool(
     'pay',
     {
       description:
         `Pay a destination using the agentfence V2 contract (function-call key only). ` +
-        `Requires a unique client_request_id preserved across retries of the same logical payment. ` +
+        `Requires a unique client_request_id AND a host/operator-issued structured payment grant matching intent_id, destination, amount_wei, chain_id, network, contract, agent, and mandatory max_fee_wei. ` +
         `${POLICY_NOTE} Broadcast is ${allowBroadcast ? 'allowed' : 'NOT allowed'} on this server instance.`,
       inputSchema: z
         .object({
@@ -123,6 +176,9 @@ export function registerTools(
           amount_wei: weiString.describe('amount in wei as decimal string'),
           client_request_id: clientRequestIdSchema.describe(
             'mandatory unique idempotency key preserved across retries ([A-Za-z0-9._:-]{1,128})',
+          ),
+          intent_id: intentIdSchema.describe(
+            'mandatory trusted business payment-intent ID bound to a structured host payment grant',
           ),
           reason: z.string().optional().describe('human-readable reason (not sent on-chain)'),
         })
@@ -134,7 +190,37 @@ export function registerTools(
           { message: `amount_wei exceeds bigint-safe range (max 10^${MAX_AMOUNT_WEI_EXPONENT})` },
         ),
     },
-    async ({ to, amount_wei, client_request_id }) => {
+    async ({ to, amount_wei, client_request_id, intent_id }) => {
+      const amountBigInt = BigInt(amount_wei);
+      // Fail-closed: reload grant registry file on EVERY `pay` invocation when configured,
+      // and verify full structured grant BEFORE calling fence.pay() (SDK also enforces independently).
+      try {
+        const activeRegistry = deps.grantRegistryFile
+          ? loadPaymentGrantRegistryFile(deps.grantRegistryFile)
+          : grantRegistry;
+        resolveAndVerifyGrant(activeRegistry, {
+          intentId: intent_id,
+          network: grantScope.network,
+          contractAccount: grantScope.contractAccount,
+          agentAccount: grantScope.agentAccount,
+          destination: to,
+          amountWei: amountBigInt,
+          chainId: 11155111,
+        });
+      } catch (e) {
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({
+                error: 'unauthorized_payment_grant',
+                message: e instanceof Error ? e.message : String(e),
+              }),
+            },
+          ],
+          isError: true,
+        };
+      }
       if (!allowBroadcast) {
         log('pay called without --allow-broadcast; broadcasting disabled');
       }
@@ -142,12 +228,15 @@ export function registerTools(
         to,
         amountWei: BigInt(amount_wei),
         clientRequestId: client_request_id,
+        intentId: intent_id,
         broadcast: allowBroadcast,
       });
       // Never return signedTx, signature scalars, or private key material.
       return textResult({
         decision: result.decision,
+        intentId: result.intentId,
         clientRequestId: result.clientRequestId,
+        nearTxHash: result.nearTxHash,
         reason: result.reason,
         payloadHash: result.payloadHash,
         txHash: result.txHash,
@@ -246,7 +335,14 @@ async function main(): Promise<void> {
     name: 'agentfence-mcp',
     version: '0.1.0',
   });
-  registerTools(server, { allowBroadcast: ALLOW_BROADCAST, fence });
+  registerTools(server, {
+    allowBroadcast: ALLOW_BROADCAST,
+    fence,
+    grantRegistry: config.grantRegistry,
+    network: 'testnet',
+    contractAccount: config.contractAccount,
+    agentAccount: config.agentAccount,
+  });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

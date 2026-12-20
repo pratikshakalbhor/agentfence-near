@@ -1,6 +1,6 @@
 // Offline unit tests: all network seams are replaced with mocks.
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { Account, KeyPair } from 'near-api-js';
+import { Account, KeyPair, baseEncode } from 'near-api-js';
 import {
   AgentFence,
   AgentFenceError,
@@ -706,7 +706,7 @@ describe('attachSignature', () => {
   });
 });
 
-describe('request_spend failover', () => {
+describe('request_spend single-attempt conservative submission', () => {
   const spendArgs = {
     destination: `evm:${OTHER}`,
     amount: '50',
@@ -716,45 +716,61 @@ describe('request_spend failover', () => {
     gas_limit: 21000,
     client_request_id: 'retry-req-0',
   };
+  const fakeBlockHash = baseEncode(new Uint8Array(32).fill(9));
 
-  function makeRpcClient() {
+  function makeRpcClient(submissionFetch: typeof fetch) {
+    const readFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (body.method === 'block') {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: '1', result: { header: { hash: fakeBlockHash } } }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: '1', result: { nonce: 1 } }),
+        { status: 200 },
+      );
+    };
     const client = new AgentFence({
       network: 'testnet',
       contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
       agentAccount: 'agentfence-agent-9a9635f2.testnet',
       agentKey: TEST_FCK_KEY,
       nearRpcUrls: ['https://rpc1.example', 'https://rpc2.example'],
+      submissionRpcUrl: 'https://submit.example',
+      readFetch,
+      submissionFetch,
     });
     return client as unknown as {
       requestSpendRpc: (args: typeof spendArgs) => Promise<SpendContractResult>;
-      provider: { connection?: { url?: string } };
+      getSubmissionRetryConfig: () => { url: string; retries: number };
     };
   }
 
-  it('retries on HTTP 429 before processing and uses the next endpoint', async () => {
-    const client = makeRpcClient();
-    const call = vi
-      .spyOn(Account.prototype, 'callFunction')
-      .mockRejectedValueOnce(new Error('RPC HTTP 429 Too Many Requests'))
-      .mockResolvedValueOnce(allowedResult() as never);
+  it('does NOT retry on HTTP 429 during submission (Phase 3B conservative rule)', async () => {
+    const submissionFetch = vi.fn(async () => new Response('Too Many Requests', { status: 429 }));
+    const client = makeRpcClient(submissionFetch as unknown as typeof fetch);
 
-    const result = await client.requestSpendRpc(spendArgs);
-
-    expect(result.decision).toBe('Allowed');
-    expect(call).toHaveBeenCalledTimes(2);
-    expect((client.provider as any).connection?.url).toBe('https://rpc2.example');
+    expect(client.getSubmissionRetryConfig().retries).toBe(0);
+    await expect(client.requestSpendRpc(spendArgs)).rejects.toMatchObject({
+      code: 'NETWORK',
+      message: expect.stringContaining('check `agentfence audit` before trying again'),
+    });
+    expect(submissionFetch).toHaveBeenCalledTimes(1);
+    expect(Account.prototype.callFunction).toBeDefined();
   });
 
   it('does not retry on timeout after sending and surfaces audit guidance', async () => {
-    const client = makeRpcClient();
-    const call = vi
-      .spyOn(Account.prototype, 'callFunction')
-      .mockRejectedValueOnce(new Error('request timed out'));
+    const submissionFetch = vi.fn(async () => {
+      throw new Error('request timed out');
+    });
+    const client = makeRpcClient(submissionFetch as unknown as typeof fetch);
 
     await expect(client.requestSpendRpc(spendArgs)).rejects.toMatchObject({
       code: 'NETWORK',
       message: expect.stringContaining('check `agentfence audit` before trying again'),
     });
-    expect(call).toHaveBeenCalledTimes(1);
+    expect(submissionFetch).toHaveBeenCalledTimes(1);
   });
 });

@@ -2,10 +2,80 @@
 // The agent holds only a function-call key; the SDK never needs (or logs)
 // anything beyond that key.
 import { contracts, chainAdapters } from 'chainsig.js';
-import { Account, JsonRpcProvider } from 'near-api-js';
+import {
+  actions,
+  baseDecode,
+  baseEncode,
+  createTransaction,
+  encodeTransaction,
+  JsonRpcProvider,
+  KeyPair,
+  KeyPairSigner,
+} from 'near-api-js';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import {
+  SqlitePaymentIntentStore,
+  validateIntentId,
+  defaultIntentDbPath,
+  makeIntentScopeKey,
+  makeNearKeyScope,
+  makeEvmSenderScope,
+  buildIntentParamsHash,
+  type PaymentIntentStore,
+  type PaymentIntentRecord,
+  type PaymentIntentState,
+  type ContractDecision,
+  type ContractSigningState,
+  type NearFinalityState,
+  type AttemptOutcome,
+  type PaymentAttemptRecord,
+  type StorePermissionsReport,
+} from './intent-store.js';
+import {
+  loadPaymentGrantRegistryFile,
+  resolveAndVerifyGrant,
+  verifyPaymentAgainstGrant,
+  type PaymentGrant,
+  type PaymentGrantRegistry,
+} from './payment-grants.js';
+
+export {
+  SqlitePaymentIntentStore,
+  validateIntentId,
+  defaultIntentDbPath,
+  makeIntentScopeKey,
+  makeNearKeyScope,
+  makeEvmSenderScope,
+  buildIntentParamsHash,
+  PAYMENT_INTENT_SCHEMA_SQL,
+  SCHEMA_VERSION,
+  U64_MAX,
+  assertValidIntentTransition,
+  type PaymentIntentStore,
+  type PaymentIntentRecord,
+  type PaymentAttemptRecord,
+  type PaymentIntentState,
+  type ContractDecision,
+  type ContractSigningState,
+  type NearFinalityState,
+  type AttemptOutcome,
+  type StorePermissionsReport,
+  type CreateOrLoadIntentParams,
+  type CreateOrLoadIntentResult,
+  type MarkSignedLocalParams,
+} from './intent-store.js';
+export {
+  validatePaymentGrant,
+  parsePaymentGrantRegistry,
+  loadPaymentGrantRegistryFile,
+  verifyPaymentAgainstGrant,
+  resolveAndVerifyGrant,
+  makeGrantKey,
+  type PaymentGrant,
+  type PaymentGrantRegistry,
+} from './payment-grants.js';
 import {
   createPublicClient,
   http,
@@ -591,12 +661,16 @@ export interface PayArgs {
   amountWei: bigint;
   broadcast?: boolean; // default false
   clientRequestId: string; // mandatory V2 idempotency key ([A-Za-z0-9._:-]{1,128})
+  /** Trusted business payment-intent ID (invoice/order/operator reference). */
+  intentId?: string;
 }
 
 export interface PayResult {
   decision: 'Allowed' | 'Blocked';
   reason?: string;
   clientRequestId: string;
+  intentId?: string;
+  nearTxHash?: string;
   payloadHash?: string;
   signedTx?: string;
   txHash?: string;
@@ -614,6 +688,35 @@ export interface AgentFenceOptions {
   evmRpcUrl?: string;
   nearRpcUrl?: string;
   nearRpcUrls?: string[];
+  /** Dedicated transaction-submission RPC URL (zero automatic retries). */
+  submissionRpcUrl?: string;
+  /** Optional persistent payment-intent store (defaults to none unless intentDbPath provided). */
+  intentStore?: PaymentIntentStore;
+  /** Optional path to SQLite payment-intent DB outside the repo. */
+  intentDbPath?: string;
+  /** Structured host/operator-issued payment grant registry (F01). */
+  grantRegistry?: PaymentGrantRegistry;
+  /** Optional path to structured grant registry JSON reloaded on EVERY `pay()` call (F01). */
+  grantRegistryFile?: string;
+  /** Enforce mandatory structured payment grant validation inside `pay()` (true for autonomous paths). */
+  requireGrant?: boolean;
+  /** Optional fetch implementation override for submission transport testing. */
+  submissionFetch?: typeof fetch;
+  /** Optional fetch implementation override for read-only RPC testing. */
+  readFetch?: typeof fetch;
+}
+
+export interface ReconcileIntentResult {
+  intentId: string;
+  clientRequestId: string;
+  state: PaymentIntentState;
+  nearTxHash: string | null;
+  nearFinality: NearFinalityState | 'disagreement';
+  contractDecision: ContractDecision | null;
+  contractStatus: ContractSigningState | null;
+  receiptSummary: string | null;
+  rpcDisagreement: boolean;
+  summary: string;
 }
 
 export interface SpendContractResult {
@@ -888,38 +991,44 @@ function parseNearRpcUrls(opts: AgentFenceOptions): string[] {
   return unique;
 }
 
-function isSpendRetryableBeforeProcessing(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  const code = (err as any)?.code ?? (err as any)?.cause?.code;
-  // Clearly rejected before processing.
-  if (/\b429\b|Too Many Requests/i.test(msg)) return true;
-  if (/\b503\b|Service Unavailable/i.test(msg)) return true;
+  /**
+   * Read-only JSON-RPC retry policy: safe for `query` / `block` / tx-status views ONLY.
+   * Transaction submission (`send_tx`) NEVER retries automatically in Phase 3B.
+   */
 
-  // Timeouts/aborted connections after the request was sent are ambiguous: do not retry.
-  if (/timeout|timed out|ETIMEDOUT|aborted|abort|ECONNRESET|socket hang up/i.test(msg)) return false;
-  if (code === 'ETIMEDOUT' || code === 'ECONNABORTED' || code === 'ECONNRESET') return false;
-
-  // Connection/DNS errors that occurred before any response.
-  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'ECONNREFUSED') return true;
-  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo|ECONNREFUSED/i.test(msg)) return true;
-  return false;
-}
-
-function spendAmbiguousOrUnsafeError(err: unknown): Error {
+function spendAmbiguousOrUnsafeError(
+  err: unknown,
+  context?: { intentId?: string; clientRequestId?: string; nearTxHash?: string | null },
+): Error {
   const base = err instanceof Error ? err.message : String(err ?? 'unknown error');
+  const meta = context?.nearTxHash
+    ? ` (near_tx_hash=${context.nearTxHash}, intent_id=${context.intentId ?? 'n/a'}, client_request_id=${context.clientRequestId ?? 'n/a'})`
+    : '';
   return new AgentFenceError(
     'NETWORK',
-    `request_spend failed (${base}). Do not retry blindly; check \`agentfence audit\` before trying again (or call \`get_request_by_client_id\`).`,
+    `request_spend failed (${base})${meta}. Zero automatic retries performed; do not retry blindly — check \`agentfence audit\` before trying again (or call \`get_request_by_client_id\` / \`reconcileIntent\`).`,
   );
 }
 
 export class AgentFence {
   private readonly opts: AgentFenceOptions;
   private readonly nearRpcUrls: string[];
+  private readonly submissionRpcUrl: string;
   private readonly nearRpcSkipUntil = new Map<string, number>();
   private nearRpcLastGood: string;
   private readonly evmRpcUrl: string;
+  /** Read-only RPC provider (failover allowed across endpoints). */
   private provider: JsonRpcProvider;
+  /** Dedicated transaction-submission provider with hidden retries DISABLED (`retries: 0`). */
+  private readonly submissionProvider: JsonRpcProvider;
+  private readonly intentStore: PaymentIntentStore | null;
+  private readonly grantRegistry: PaymentGrantRegistry | null;
+  private readonly grantRegistryFile: string | null;
+  private readonly requireGrant: boolean;
+  private readonly submissionFetch: typeof fetch;
+  private readonly readFetch: typeof fetch;
+  private lastRetainedNearTxHash: string | null = null;
+  private readonly defaultNearRequestSpend: Deps['nearRequestSpend'];
   private readonly deps: Deps;
 
   constructor(opts: AgentFenceOptions) {
@@ -942,6 +1051,7 @@ export class AgentFence {
       );
     }
     this.nearRpcLastGood = firstNearRpcUrl;
+    this.submissionRpcUrl = opts.submissionRpcUrl ?? firstNearRpcUrl;
     this.evmRpcUrl = opts.evmRpcUrl ?? SEPOLIA_RPC_DEFAULT;
     // Secrets are loaded by the caller-provided key material; the key
     // string itself is never logged.
@@ -951,17 +1061,93 @@ export class AgentFence {
         'agentKeyFile or agentKey (function-call key) is required',
       );
     }
-    this.provider = new JsonRpcProvider({ url: this.nearRpcLastGood });
+    this.provider = new JsonRpcProvider(
+      { url: this.nearRpcLastGood },
+      { retries: 0, wait: 0, backoff: 1 },
+    );
+    this.submissionProvider = new JsonRpcProvider(
+      { url: this.submissionRpcUrl },
+      { retries: 0, wait: 0, backoff: 1 },
+    );
+    this.intentStore =
+      opts.intentStore ??
+      (opts.intentDbPath ? new SqlitePaymentIntentStore(opts.intentDbPath) : null);
+    this.grantRegistry = opts.grantRegistry ?? null;
+    this.grantRegistryFile = opts.grantRegistryFile ?? null;
+    this.requireGrant = opts.requireGrant === true;
+    this.submissionFetch = opts.submissionFetch ?? globalThis.fetch.bind(globalThis);
+    this.readFetch = opts.readFetch ?? globalThis.fetch.bind(globalThis);
+    this.defaultNearRequestSpend = async (args) => this.requestSpendRpc(args);
     this.deps = {
       deriveEvmAddress: (c, a, rpc) => deriveEvmAddress(c, a, rpc),
       getNonceAndFees: (addr, rpc) => getNonceAndFees(addr, rpc),
       nearCallView: (method, args) => this.callViewRpc(method, args),
-      nearRequestSpend: async (args) => this.requestSpendRpc(args),
+      nearRequestSpend: this.defaultNearRequestSpend,
       attachSignature: (result, args) => attachSignature(result, args),
       recoverSigner: (hash, attached) => recoverSigner(hash, attached),
       broadcastSepolia: async (signedTx) =>
         broadcastSepolia(signedTx, this.evmRpcUrl),
     };
+  }
+
+  /** Expose the dedicated submission provider's retry config (must always be `retries: 0`). */
+  getSubmissionRetryConfig(): { url: string; retries: number } {
+    const opts = (this.submissionProvider as unknown as { options?: { retries?: number } }).options;
+    return { url: this.submissionRpcUrl, retries: opts?.retries ?? -1 };
+  }
+
+  /** Return the configured persistent payment-intent store, if any. */
+  getIntentStore(): PaymentIntentStore | null {
+    return this.intentStore;
+  }
+
+  /** Explicitly allow callers to close the underlying SQLite connection. */
+  closeIntentStore(): void {
+    this.intentStore?.close();
+  }
+
+  /** Summarize individual `receipts_outcome` entries for the target contract account (F04). */
+  private summarizeReceiptsOutcome(receiptsOutcome: unknown): {
+    total: number;
+    succeeded: number;
+    failed: number;
+    contractSucceeded: number;
+    contractFailed: number;
+    mixed: boolean;
+    hasRequestCreatingSuccess: boolean;
+    json: string;
+  } {
+    const receipts = Array.isArray(receiptsOutcome) ? receiptsOutcome : [];
+    let succeeded = 0;
+    let failed = 0;
+    let contractSucceeded = 0;
+    let contractFailed = 0;
+    for (const r of receipts) {
+      const outcome = (r as any)?.outcome;
+      const executorId = typeof outcome?.executor_id === 'string' ? outcome.executor_id : '';
+      const st = outcome?.status;
+      const ok = st && typeof st === 'object' && ('SuccessValue' in st || 'SuccessReceiptId' in st);
+      const isFail = st && typeof st === 'object' && 'Failure' in st;
+      if (ok) {
+        succeeded += 1;
+        if (executorId === this.opts.contractAccount) contractSucceeded += 1;
+      } else if (isFail) {
+        failed += 1;
+        if (executorId === this.opts.contractAccount) contractFailed += 1;
+      }
+    }
+    const mixed = succeeded > 0 && failed > 0;
+    const hasRequestCreatingSuccess = contractSucceeded > 0;
+    const summary = {
+      total: receipts.length,
+      succeeded,
+      failed,
+      contractSucceeded,
+      contractFailed,
+      mixed,
+      hasRequestCreatingSuccess,
+    };
+    return { ...summary, json: JSON.stringify(summary) };
   }
 
   private rpcOrder(): string[] {
@@ -990,7 +1176,7 @@ export class AgentFence {
     let lastErr: unknown = null;
     for (const url of this.rpcOrder()) {
       try {
-        const res = await fetch(url, {
+        const res = await this.readFetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
@@ -1016,7 +1202,7 @@ export class AgentFence {
           continue;
         }
         this.nearRpcLastGood = url;
-        this.provider = new JsonRpcProvider({ url });
+        this.provider = new JsonRpcProvider({ url }, { retries: 0, wait: 0, backoff: 1 });
         const text = new TextDecoder().decode(new Uint8Array(resultBytes));
         return parseLosslessJson(text);
       } catch (e) {
@@ -1028,33 +1214,657 @@ export class AgentFence {
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? 'RPC request failed'));
   }
 
-  private async requestSpendRpc(args: SpendContractArgs): Promise<SpendContractResult> {
+  /** Read-only JSON-RPC helper with failover (never used for `send_tx`). */
+  private async readJsonRpc(method: string, params: Record<string, unknown>): Promise<any> {
     let lastErr: unknown = null;
-    const key = await this.resolveFckKey();
     for (const url of this.rpcOrder()) {
       try {
-        this.provider = new JsonRpcProvider({ url });
-        const account = new Account(this.opts.agentAccount, this.provider, key as never);
-        const result = await account.callFunction({
-          contractId: this.opts.contractAccount,
-          methodName: 'request_spend',
-          args: args as unknown as Record<string, unknown>,
-          gas: '400000000000000',
-          deposit: '0',
+        const res = await this.readFetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 'sdk-read', method, params }),
         });
-        this.nearRpcLastGood = url;
-        return result as unknown as SpendContractResult;
-      } catch (e) {
-        if (isSpendRetryableBeforeProcessing(e)) {
+        if (!res.ok) {
           this.nearRpcSkipUntil.set(url, Date.now() + 60000);
-          lastErr = e;
+          lastErr = new Error(`RPC HTTP ${res.status}`);
           continue;
         }
-        throw spendAmbiguousOrUnsafeError(e);
+        const json = (await res.json()) as any;
+        if (json.error) {
+          lastErr = new Error(json.error.message || JSON.stringify(json.error));
+          continue;
+        }
+        if (!('result' in json)) {
+          lastErr = new Error('RPC response missing result');
+          continue;
+        }
+        this.nearRpcLastGood = url;
+        return json.result;
+      } catch (e) {
+        this.nearRpcSkipUntil.set(url, Date.now() + 60000);
+        lastErr = e;
       }
     }
-    // Only reached when every attempted endpoint clearly rejected before processing.
-    throw spendAmbiguousOrUnsafeError(lastErr ?? new Error('RPC request failed'));
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? 'read RPC failed'));
+  }
+
+  /**
+   * Sign `request_spend` exactly once, retain its deterministic NEAR transaction
+   * hash BEFORE submission, persist `SignedLocal` -> `Submitting`, and submit
+   * via the dedicated zero-retry submission transport.
+   *
+   * Zero automatic retries on ANY error (including HTTP 429, 500, 503, 408, DNS,
+   * ECONNREFUSED, ECONNRESET, timeout, abort, or malformed response).
+   */
+  private async requestSpendRpc(
+    args: SpendContractArgs,
+    intentCtx?: {
+      scopeKey: string;
+      intentId: string;
+      paramsHash: string;
+      ownerToken: string;
+      expectedVersion: number;
+      nearKeyScope?: string;
+      evmSenderScope?: string;
+    },
+  ): Promise<SpendContractResult> {
+    this.lastRetainedNearTxHash = null;
+
+    const keyStr = await this.resolveFckKey();
+    const keyPair = KeyPair.fromString(keyStr as never);
+    const signer = new KeyPairSigner(keyPair);
+    const publicKey = await signer.getPublicKey();
+    const nearKeyScope = makeNearKeyScope(
+      this.opts.network,
+      this.opts.agentAccount,
+      publicKey.toString(),
+    );
+
+    // F02: Assert BOTH execution lock scopes (near_key + evm_sender) were ALREADY
+    // acquired atomically before nonce selection, fee selection, or signing.
+    if (this.intentStore && intentCtx) {
+      if (intentCtx.nearKeyScope && intentCtx.nearKeyScope !== nearKeyScope) {
+        throw spendAmbiguousOrUnsafeError(
+          new Error('signing public key does not match atomically locked near_key scope'),
+        );
+      }
+      const requiredScopes = intentCtx.evmSenderScope
+        ? [intentCtx.evmSenderScope, nearKeyScope]
+        : [nearKeyScope];
+      this.intentStore.assertLocksHeld(intentCtx.scopeKey, intentCtx.ownerToken, requiredScopes);
+    }
+
+    // 1. Read finalized block hash + access key nonce via read-only failover RPC.
+    const [blockRes, accessKeyRes] = await Promise.all([
+      this.readJsonRpc('block', { finality: 'final' }),
+      this.readJsonRpc('query', {
+        request_type: 'view_access_key',
+        finality: 'final',
+        account_id: this.opts.agentAccount,
+        public_key: publicKey.toString(),
+      }),
+    ]);
+    const recentBlockHash: string | undefined = blockRes?.header?.hash;
+    if (!recentBlockHash) {
+      throw spendAmbiguousOrUnsafeError(new Error('read RPC returned no finalized block hash'));
+    }
+    const chainAccessKeyNonce = BigInt(accessKeyRes?.nonce ?? 0);
+
+    // 2. Allocate NEAR access-key nonce atomically with u64::MAX guard (distinct from evm_nonce).
+    const nearAccessKeyNonce = this.intentStore
+      ? this.intentStore.allocateNearKeyNonce(
+          this.opts.network,
+          this.opts.agentAccount,
+          publicKey.toString(),
+          chainAccessKeyNonce,
+        )
+      : chainAccessKeyNonce + 1n;
+
+    // 3. Construct & sign transaction EXACTLY ONCE (no Account.callFunction / retries=10).
+    const tx = createTransaction(
+      this.opts.agentAccount,
+      publicKey,
+      this.opts.contractAccount,
+      nearAccessKeyNonce,
+      [
+        actions.functionCall(
+          'request_spend',
+          args as unknown as Record<string, unknown>,
+          400_000_000_000_000n,
+          0n,
+        ),
+      ],
+      baseDecode(recentBlockHash),
+    );
+    const { txHash, signedTransaction } = await signer.signTransaction(tx);
+    const nearTxHash = baseEncode(txHash);
+    const signedTxBase64 = Buffer.from(encodeTransaction(signedTransaction)).toString('base64');
+    this.lastRetainedNearTxHash = nearTxHash;
+
+    // 4. Persist SignedLocal -> Submitting (append-only payment_attempts + CAS) BEFORE network I/O.
+    //    No raw signed transaction bytes are stored in SQLite or logged.
+    let currentVersion = intentCtx?.expectedVersion ?? 0;
+    let attemptId: string | undefined;
+    if (this.intentStore && intentCtx) {
+      const signed = this.intentStore.markSignedLocal({
+        scopeKey: intentCtx.scopeKey,
+        expectedVersion: currentVersion,
+        ownerToken: intentCtx.ownerToken,
+        evmNonce: args.nonce,
+        maxFeePerGas: args.max_fee_per_gas,
+        maxPriorityFeePerGas: args.max_priority_fee_per_gas,
+        gasLimit: args.gas_limit,
+        paramsHash: intentCtx.paramsHash,
+        nearPublicKey: publicKey.toString(),
+        nearAccessKeyNonce: nearAccessKeyNonce.toString(),
+        nearTxHash,
+        nearKeyScope,
+      });
+      currentVersion = signed.record.version;
+      attemptId = signed.attempt.attemptId;
+      const submitting = this.intentStore.markSubmitting({
+        scopeKey: intentCtx.scopeKey,
+        expectedVersion: currentVersion,
+        ownerToken: intentCtx.ownerToken,
+        attemptId,
+      });
+      currentVersion = submitting.version;
+    }
+
+    // 5. Submit ONCE with ZERO automatic retries AND explicit `redirect: 'error'` (F05).
+    const body = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 'sdk-send',
+      method: 'send_tx',
+      params: {
+        signed_tx_base64: signedTxBase64,
+        wait_until: 'FINAL',
+      },
+    });
+    const ctxMeta = {
+      intentId: intentCtx?.intentId,
+      clientRequestId: args.client_request_id,
+      nearTxHash,
+    };
+
+    let res: Response;
+    try {
+      res = await this.submissionFetch(this.submissionRpcUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        redirect: 'error',
+        body,
+      });
+    } catch (e) {
+      if (this.intentStore && intentCtx) {
+        this.intentStore.markAmbiguous({
+          scopeKey: intentCtx.scopeKey,
+          expectedVersion: currentVersion,
+          ownerToken: intentCtx.ownerToken,
+          lastError: e instanceof Error ? e.message : String(e),
+          nearFinality: 'unknown',
+          attemptId,
+          attemptOutcome: 'ambiguous',
+        });
+      }
+      throw spendAmbiguousOrUnsafeError(e, ctxMeta);
+    }
+
+    // Explicitly reject redirects (301/302/303/307/308) even if a custom fetch didn't throw.
+    if (res.status >= 300 && res.status < 400) {
+      const msg = `submission redirect rejected (HTTP ${res.status})`;
+      if (this.intentStore && intentCtx) {
+        this.intentStore.markAmbiguous({
+          scopeKey: intentCtx.scopeKey,
+          expectedVersion: currentVersion,
+          ownerToken: intentCtx.ownerToken,
+          lastError: msg,
+          nearFinality: 'unknown',
+          attemptId,
+          attemptOutcome: 'ambiguous',
+        });
+      }
+      throw spendAmbiguousOrUnsafeError(new Error(msg), ctxMeta);
+    }
+
+    if (!res.ok) {
+      const msg = `RPC HTTP ${res.status}`;
+      if (this.intentStore && intentCtx) {
+        this.intentStore.markAmbiguous({
+          scopeKey: intentCtx.scopeKey,
+          expectedVersion: currentVersion,
+          ownerToken: intentCtx.ownerToken,
+          lastError: msg,
+          nearFinality: 'unknown',
+          attemptId,
+          attemptOutcome: 'ambiguous',
+        });
+      }
+      throw spendAmbiguousOrUnsafeError(new Error(msg), ctxMeta);
+    }
+
+    let json: any;
+    try {
+      json = await res.json();
+    } catch (e) {
+      const msg = `malformed JSON RPC response: ${e instanceof Error ? e.message : String(e)}`;
+      if (this.intentStore && intentCtx) {
+        this.intentStore.markAmbiguous({
+          scopeKey: intentCtx.scopeKey,
+          expectedVersion: currentVersion,
+          ownerToken: intentCtx.ownerToken,
+          lastError: msg,
+          nearFinality: 'unknown',
+          attemptId,
+          attemptOutcome: 'ambiguous',
+        });
+      }
+      throw spendAmbiguousOrUnsafeError(new Error(msg), ctxMeta);
+    }
+
+    if (!json || typeof json !== 'object' || json.error || !json.result) {
+      const msg = json?.error?.message ?? 'RPC returned error or missing result';
+      if (this.intentStore && intentCtx) {
+        this.intentStore.markAmbiguous({
+          scopeKey: intentCtx.scopeKey,
+          expectedVersion: currentVersion,
+          ownerToken: intentCtx.ownerToken,
+          lastError: msg,
+          nearFinality: 'unknown',
+          attemptId,
+          attemptOutcome: 'ambiguous',
+        });
+      }
+      throw spendAmbiguousOrUnsafeError(new Error(msg), ctxMeta);
+    }
+
+    const receiptSummary = this.summarizeReceiptsOutcome(json.result.receipts_outcome);
+    const status = json.result.status;
+    if (status && typeof status === 'object' && 'Failure' in status) {
+      const msg = `transaction finalized with Failure: ${JSON.stringify(status.Failure)}`;
+      if (this.intentStore && intentCtx) {
+        // If any receipt for our contract succeeded alongside failure, stay Ambiguous!
+        if (receiptSummary.hasRequestCreatingSuccess || receiptSummary.mixed) {
+          this.intentStore.markAmbiguous({
+            scopeKey: intentCtx.scopeKey,
+            expectedVersion: currentVersion,
+            ownerToken: intentCtx.ownerToken,
+            lastError: `${msg} (mixed receipt outcome)`,
+            nearFinality: 'failed',
+            receiptSummary: receiptSummary.json,
+            attemptId,
+            attemptOutcome: 'ambiguous',
+          });
+        } else {
+          this.intentStore.markFinalizedFailure({
+            scopeKey: intentCtx.scopeKey,
+            expectedVersion: currentVersion,
+            ownerToken: intentCtx.ownerToken,
+            lastError: msg,
+            nearFinality: 'failed',
+            receiptSummary: receiptSummary.json,
+            attemptId,
+            attemptOutcome: 'tx_failed',
+          });
+        }
+      }
+      throw new AgentFenceError('NETWORK', `${msg} (near_tx_hash=${nearTxHash})`);
+    }
+
+    if (status && typeof status === 'object' && typeof status.SuccessValue === 'string') {
+      let decoded: SpendContractResult;
+      try {
+        const text = Buffer.from(status.SuccessValue, 'base64').toString('utf8');
+        decoded = JSON.parse(text) as SpendContractResult;
+      } catch (e) {
+        const msg = `malformed SuccessValue payload: ${e instanceof Error ? e.message : String(e)}`;
+        if (this.intentStore && intentCtx) {
+          this.intentStore.markAmbiguous({
+            scopeKey: intentCtx.scopeKey,
+            expectedVersion: currentVersion,
+            ownerToken: intentCtx.ownerToken,
+            lastError: msg,
+            nearFinality: 'succeeded',
+            receiptSummary: receiptSummary.json,
+            attemptId,
+            attemptOutcome: 'tx_succeeded_unknown',
+          });
+        }
+        throw spendAmbiguousOrUnsafeError(new Error(msg), ctxMeta);
+      }
+
+      if (this.intentStore && intentCtx) {
+        if (decoded.decision === 'Blocked') {
+          // A NEAR tx succeeded, NOT a payment authorization or MPC signing!
+          this.intentStore.markFinalizedBlocked({
+            scopeKey: intentCtx.scopeKey,
+            expectedVersion: currentVersion,
+            ownerToken: intentCtx.ownerToken,
+            lastError: decoded.reason ?? 'contract returned Blocked',
+            nearFinality: 'succeeded',
+            receiptSummary: receiptSummary.json,
+            attemptId,
+            attemptOutcome: 'tx_succeeded_blocked',
+          });
+        } else if (decoded.decision === 'Allowed' && decoded.signature) {
+          this.intentStore.markFinalizedSigned({
+            scopeKey: intentCtx.scopeKey,
+            expectedVersion: currentVersion,
+            ownerToken: intentCtx.ownerToken,
+            contractDecision: 'Allowed',
+            contractStatus: 'Signed',
+            nearFinality: 'succeeded',
+            receiptSummary: receiptSummary.json,
+            attemptId,
+            attemptOutcome: 'tx_succeeded_allowed',
+          });
+        } else {
+          // Allowed without signature or unknown decision => stay Ambiguous!
+          this.intentStore.markAmbiguous({
+            scopeKey: intentCtx.scopeKey,
+            expectedVersion: currentVersion,
+            ownerToken: intentCtx.ownerToken,
+            lastError: 'NEAR tx succeeded without definitive Signed evidence',
+            contractDecision: decoded.decision === 'Allowed' ? 'Allowed' : null,
+            contractStatus: null,
+            nearFinality: 'succeeded',
+            receiptSummary: receiptSummary.json,
+            attemptId,
+            attemptOutcome: 'tx_succeeded_unknown',
+          });
+        }
+      }
+      return decoded;
+    }
+
+    const msg = 'RPC returned unrecognized transaction status';
+    if (this.intentStore && intentCtx) {
+      this.intentStore.markAmbiguous({
+        scopeKey: intentCtx.scopeKey,
+        expectedVersion: currentVersion,
+        ownerToken: intentCtx.ownerToken,
+        lastError: msg,
+        nearFinality: 'unknown',
+        receiptSummary: receiptSummary.json,
+        attemptId,
+        attemptOutcome: 'ambiguous',
+      });
+    }
+    throw spendAmbiguousOrUnsafeError(new Error(msg), ctxMeta);
+  }
+
+  /**
+   * Read-only CAS reconciliation of a persisted payment intent across all configured
+   * read-only RPC endpoints (detecting endpoint disagreement), receipt outcomes,
+   * and `get_request_by_client_id`. Never resubmits or re-signs.
+   */
+  async reconcileIntent(intentId: string): Promise<ReconcileIntentResult> {
+    if (!this.intentStore) {
+      throw new AgentFenceError('CONFIG', 'intentStore is not configured on this AgentFence instance');
+    }
+    const record = this.intentStore.getByScope(
+      this.opts.network,
+      this.opts.contractAccount,
+      this.opts.agentAccount,
+      intentId,
+    );
+    if (!record) {
+      throw new AgentFenceError('CONFIG', 'payment intent not found');
+    }
+
+    let contractRecord: RequestRecord | null = null;
+    try {
+      contractRecord = await this.getRequestByClientId(record.clientRequestId);
+    } catch {
+      contractRecord = null;
+    }
+
+    const observedFinalities: NearFinalityState[] = [];
+    let lastReceiptSummary: ReturnType<AgentFence['summarizeReceiptsOutcome']> | null = null;
+    let decodedDecision: ContractDecision | null = record.contractDecision;
+
+    if (record.nearTxHash) {
+      for (const url of this.nearRpcUrls) {
+        try {
+          const res = await this.readFetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 'sdk-reconcile',
+              method: 'EXPERIMENTAL_tx_status',
+              params: {
+                tx_hash: record.nearTxHash,
+                sender_account_id: this.opts.agentAccount,
+                wait_until: 'FINAL',
+              },
+            }),
+          });
+          if (!res.ok) continue;
+          const json = (await res.json()) as any;
+          const st = json?.result?.status;
+          if (json?.result?.receipts_outcome) {
+            lastReceiptSummary = this.summarizeReceiptsOutcome(json.result.receipts_outcome);
+          }
+          if (st && typeof st === 'object' && typeof st.SuccessValue === 'string') {
+            observedFinalities.push('succeeded');
+            if (st.SuccessValue.length > 0) {
+              try {
+                const dec = JSON.parse(Buffer.from(st.SuccessValue, 'base64').toString('utf8')) as Partial<SpendContractResult>;
+                if (dec.decision === 'Allowed' || dec.decision === 'Blocked') {
+                  decodedDecision = dec.decision;
+                }
+              } catch {
+                // Ignore unparseable SuccessValue; handled conservatively below.
+              }
+            }
+          } else if (st && typeof st === 'object' && 'Failure' in st) {
+            observedFinalities.push('failed');
+          }
+        } catch {
+          // Ignore single endpoint error during multi-RPC check.
+        }
+      }
+    }
+
+    const distinct = Array.from(new Set(observedFinalities));
+    const rpcDisagreement = distinct.length > 1;
+    const contractStatus: ContractSigningState | null = contractRecord?.status ?? null;
+    const receiptJson = lastReceiptSummary?.json ?? record.receiptSummary;
+
+    if (rpcDisagreement) {
+      const updated = this.intentStore.reconcileUpdate({
+        scopeKey: record.scopeKey,
+        expectedVersion: record.version,
+        state: 'Ambiguous',
+        contractDecision: decodedDecision,
+        contractStatus,
+        nearFinality: 'unknown',
+        receiptSummary: receiptJson,
+        lastError: `RPC endpoint disagreement on near_tx_hash=${record.nearTxHash}: ${distinct.join(' vs ')}`,
+        releaseLocksIfTerminal: false,
+      });
+      return {
+        intentId: updated.intentId,
+        clientRequestId: updated.clientRequestId,
+        state: updated.state,
+        nearTxHash: updated.nearTxHash,
+        nearFinality: 'disagreement',
+        contractDecision: updated.contractDecision,
+        contractStatus,
+        receiptSummary: updated.receiptSummary,
+        rpcDisagreement: true,
+        summary: 'RPC endpoints disagreed on transaction finality; staying Ambiguous (manual inspection required).',
+      };
+    }
+
+    const nearFinality: NearFinalityState = distinct[0] ?? (record.nearFinality ?? 'unknown');
+
+    if (contractStatus === 'Signed') {
+      if (decodedDecision === 'Blocked') {
+        const updated = this.intentStore.reconcileUpdate({
+          scopeKey: record.scopeKey,
+          expectedVersion: record.version,
+          state: 'Ambiguous',
+          contractDecision: decodedDecision,
+          contractStatus,
+          nearFinality,
+          receiptSummary: receiptJson,
+          lastError: 'conflicting evidence: tx decoded Blocked while contract record is Signed',
+          releaseLocksIfTerminal: false,
+        });
+        return {
+          intentId: updated.intentId,
+          clientRequestId: updated.clientRequestId,
+          state: updated.state,
+          nearTxHash: updated.nearTxHash,
+          nearFinality,
+          contractDecision: decodedDecision,
+          contractStatus,
+          receiptSummary: updated.receiptSummary,
+          rpcDisagreement: false,
+          summary: 'Conflicting evidence (decoded Blocked vs contract Signed); staying Ambiguous.',
+        };
+      }
+      const updated = this.intentStore.reconcileUpdate({
+        scopeKey: record.scopeKey,
+        expectedVersion: record.version,
+        state: 'FinalizedSigned',
+        contractDecision: 'Allowed',
+        contractStatus: 'Signed',
+        nearFinality: nearFinality === 'unknown' ? 'succeeded' : nearFinality,
+        receiptSummary: receiptJson,
+        releaseLocksIfTerminal: true,
+      });
+      return {
+        intentId: updated.intentId,
+        clientRequestId: updated.clientRequestId,
+        state: updated.state,
+        nearTxHash: updated.nearTxHash,
+        nearFinality,
+        contractDecision: 'Allowed',
+        contractStatus: 'Signed',
+        receiptSummary: updated.receiptSummary,
+        rpcDisagreement: false,
+        summary: 'Reconciled as FinalizedSigned (Allowed + Signed; signing does NOT prove Ethereum settlement).',
+      };
+    }
+
+    if (contractStatus === 'Signing' || contractStatus === 'SigningAmbiguous') {
+      const updated = this.intentStore.reconcileUpdate({
+        scopeKey: record.scopeKey,
+        expectedVersion: record.version,
+        state: 'Ambiguous',
+        contractDecision: 'Allowed',
+        contractStatus,
+        nearFinality,
+        receiptSummary: receiptJson,
+        lastError: `contract request status is ${contractStatus}`,
+        releaseLocksIfTerminal: false,
+      });
+      return {
+        intentId: updated.intentId,
+        clientRequestId: updated.clientRequestId,
+        state: updated.state,
+        nearTxHash: updated.nearTxHash,
+        nearFinality,
+        contractDecision: 'Allowed',
+        contractStatus,
+        receiptSummary: updated.receiptSummary,
+        rpcDisagreement: false,
+        summary: `Contract request is ${contractStatus}; STOP (no automatic retry; lock stays held).`,
+      };
+    }
+
+    // Explicit Blocked contract decision with no request record => FinalizedBlocked (distinct terminal state).
+    if (nearFinality === 'succeeded' && decodedDecision === 'Blocked' && !contractRecord) {
+      const updated = this.intentStore.reconcileUpdate({
+        scopeKey: record.scopeKey,
+        expectedVersion: record.version,
+        state: 'FinalizedBlocked',
+        contractDecision: 'Blocked',
+        contractStatus: null,
+        nearFinality: 'succeeded',
+        receiptSummary: receiptJson,
+        lastError: 'contract returned Blocked (no signature issued)',
+        releaseLocksIfTerminal: true,
+      });
+      return {
+        intentId: updated.intentId,
+        clientRequestId: updated.clientRequestId,
+        state: updated.state,
+        nearTxHash: updated.nearTxHash,
+        nearFinality: 'succeeded',
+        contractDecision: 'Blocked',
+        contractStatus: null,
+        receiptSummary: updated.receiptSummary,
+        rpcDisagreement: false,
+        summary: 'NEAR tx succeeded with contract decision Blocked (FinalizedBlocked; no payment authorization or MPC signing).',
+      };
+    }
+
+    // Only definitive tx failure + zero contract record + no mixed/successful contract receipt => FinalizedFailure.
+    if (
+      nearFinality === 'failed' &&
+      !contractRecord &&
+      !lastReceiptSummary?.hasRequestCreatingSuccess &&
+      !lastReceiptSummary?.mixed
+    ) {
+      const updated = this.intentStore.reconcileUpdate({
+        scopeKey: record.scopeKey,
+        expectedVersion: record.version,
+        state: 'FinalizedFailure',
+        contractDecision: null,
+        contractStatus: null,
+        nearFinality: 'failed',
+        receiptSummary: receiptJson,
+        lastError: 'NEAR tx finalized Failure and no contract request record exists',
+        releaseLocksIfTerminal: true,
+      });
+      return {
+        intentId: updated.intentId,
+        clientRequestId: updated.clientRequestId,
+        state: updated.state,
+        nearTxHash: updated.nearTxHash,
+        nearFinality: 'failed',
+        contractDecision: null,
+        contractStatus: null,
+        receiptSummary: updated.receiptSummary,
+        rpcDisagreement: false,
+        summary: 'FinalizedFailure confirmed with no contract record or mixed receipts. Manual retry requires explicit operator authorization.',
+      };
+    }
+
+    // Missing contract record, succeeded tx without Signed evidence, or mixed receipts ALWAYS stay Ambiguous!
+    const reason =
+      lastReceiptSummary?.mixed || lastReceiptSummary?.hasRequestCreatingSuccess
+        ? 'mixed or incomplete receipt evidence; staying Ambiguous (manual inspection required).'
+        : nearFinality === 'succeeded'
+          ? 'NEAR tx succeeded without Allowed/Signed evidence; staying Ambiguous.'
+          : 'Outcome remains unresolved/unknown (missing record alone never proves failure). Do NOT retry automatically.';
+    const updated = this.intentStore.reconcileUpdate({
+      scopeKey: record.scopeKey,
+      expectedVersion: record.version,
+      state: record.state === 'Prepared' ? 'Prepared' : 'Ambiguous',
+      contractDecision: decodedDecision,
+      contractStatus,
+      nearFinality,
+      receiptSummary: receiptJson,
+      lastError: reason,
+      releaseLocksIfTerminal: false,
+    });
+    return {
+      intentId: updated.intentId,
+      clientRequestId: updated.clientRequestId,
+      state: updated.state,
+      nearTxHash: updated.nearTxHash,
+      nearFinality,
+      contractDecision: updated.contractDecision,
+      contractStatus,
+      receiptSummary: updated.receiptSummary,
+      rpcDisagreement: false,
+      summary: reason,
+    };
   }
 
   private async resolveFckKey(): Promise<string> {
@@ -1073,7 +1883,7 @@ export class AgentFence {
       if (e instanceof AgentFenceError) throw e;
       throw new AgentFenceError(
         'CONFIG',
-        `could not read agent key file ${file}`,
+        'could not read agent key file',
       );
     }
   }
@@ -1216,141 +2026,374 @@ export class AgentFence {
   async pay(args: PayArgs): Promise<PayResult> {
     const clientRequestId = validateClientRequestId(args.clientRequestId);
     const destination = normalizeDestination(args.to);
+    const intentId = args.intentId !== undefined ? validateIntentId(args.intentId) : undefined;
+
+    // F01: Reload grant registry on EVERY `pay()` call when file-backed, and freeze
+    // ONE immutable validated grant snapshot for the entire execution.
+    let activeGrant: Readonly<PaymentGrant> | null = null;
+    if (this.requireGrant || this.grantRegistry || this.grantRegistryFile) {
+      if (!intentId) {
+        throw new AgentFenceError('CONFIG', 'structured payment grant requires an explicit intentId');
+      }
+      try {
+        const registrySnapshot = this.grantRegistryFile
+          ? loadPaymentGrantRegistryFile(this.grantRegistryFile)
+          : this.grantRegistry;
+        const resolved = resolveAndVerifyGrant(registrySnapshot, {
+          intentId,
+          network: this.opts.network,
+          contractAccount: this.opts.contractAccount,
+          agentAccount: this.opts.agentAccount,
+          destination,
+          amountWei: args.amountWei,
+          chainId: 11155111,
+        });
+        activeGrant = Object.freeze({ ...resolved });
+      } catch (e) {
+        throw new AgentFenceError('CONFIG', e instanceof Error ? e.message : String(e));
+      }
+    }
+
+    // Persistent business-level payment-intent enforcement (when store configured).
+    let intentRecord: PaymentIntentRecord | null = null;
+    if (this.intentStore && intentId) {
+      let created: boolean;
+      try {
+        const res = this.intentStore.createOrLoadPrepared({
+          network: this.opts.network,
+          contractAccount: this.opts.contractAccount,
+          agentAccount: this.opts.agentAccount,
+          intentId,
+          clientRequestId,
+          destination,
+          amountWei: args.amountWei.toString(),
+          chainId: 11155111,
+        });
+        intentRecord = res.record;
+        created = res.created;
+      } catch (e) {
+        throw new AgentFenceError('CONFIG', e instanceof Error ? e.message : String(e));
+      }
+      if (!created) {
+        // Block replacement authorization for any existing/unresolved/finalized intent,
+        // even if a caller/LLM supplied a different clientRequestId or toolUse.id!
+        if (intentRecord.clientRequestId !== clientRequestId) {
+          throw new AgentFenceError(
+            'CONFIG',
+            `intent_id already bound to a different client_request_id (state=${intentRecord.state}); replacement authorization rejected`,
+          );
+        }
+        if (intentRecord.state === 'FinalizedSigned') {
+          throw new AgentFenceError(
+            'NETWORK',
+            `intent is already FinalizedSigned (near_tx_hash=${intentRecord.nearTxHash ?? 'n/a'}); refusing duplicate signing`,
+          );
+        }
+        if (intentRecord.state === 'FinalizedBlocked') {
+          throw new AgentFenceError(
+            'NETWORK',
+            `intent is terminal FinalizedBlocked (near_tx_hash=${intentRecord.nearTxHash ?? 'n/a'}); refusing automatic or silent retry`,
+          );
+        }
+        if (intentRecord.state === 'SignedLocal' || intentRecord.state === 'Submitting' || intentRecord.state === 'Ambiguous') {
+          throw new AgentFenceError(
+            'NETWORK',
+            `intent is unresolved in state=${intentRecord.state} (near_tx_hash=${intentRecord.nearTxHash ?? 'n/a'}); manual reconciliation required — zero automatic retries`,
+          );
+        }
+        if (intentRecord.state === 'FinalizedFailure') {
+          throw new AgentFenceError(
+            'NETWORK',
+            'intent is terminal FinalizedFailure; manual retry transitions are disabled in this release (historical payment_attempts preserved)',
+          );
+        }
+      }
+    }
+
     const derived = await this.deps.deriveEvmAddress(
       this.opts.contractAccount,
       this.opts.agentAccount,
       this.evmRpcUrl,
     );
-    const fees = await this.deps.getNonceAndFees(derived.address, this.evmRpcUrl);
-    if (!feeWithinCap(fees.max_fee_per_gas)) {
-      throw new AgentFenceError(
-        'FEE_CAP',
-        `fee ${fees.max_fee_per_gas * GAS_LIMIT} exceeds MAX_FEE_WEI ${MAX_FEE_WEI}`,
-      );
-    }
-    const spendArgs = buildSpendArgs(
-      destination,
-      args.amountWei.toString(),
-      fees.nonce,
-      fees.max_fee_per_gas,
-      fees.max_priority_fee_per_gas,
-      clientRequestId,
-    );
 
-    // Independently compute the unsigned EIP-1559 tx bytes and keccak256 hash
-    // locally so a rogue RPC or contract cannot substitute a different payload.
-    const localTx = buildUnsignedEvmTx(spendArgs);
-    const localUnsignedHex = localTx.unsignedTx.slice(2).toLowerCase();
-
-    const previewHash = (await this.callView(
-      'preview_payload',
-      spendArgs as unknown as Record<string, unknown>,
-    )) as string;
-
-    if (!previewHash || previewHash.toLowerCase() !== localTx.payloadHash) {
-      throw new AgentFenceError(
-        'PAYLOAD_MISMATCH',
-        `preview payload mismatch: preview ${previewHash} != local ${localTx.payloadHash}`,
-      );
-    }
-
-    // Check on-chain request record by stable client_request_id BEFORE signing so
-    // duplicate/in-flight/ambiguous requests are never re-submitted.
-    const existingRecord = await this.getRequestByClientId(clientRequestId);
-    if (existingRecord) {
-      const preCheck = evaluateRetrySafety({
-        clientRequestId,
-        originalTxFinality: 'unknown',
-        conflictingTxPending: false,
-        requestRecord: existingRecord,
-      });
-      throw new AgentFenceError(
-        'NETWORK',
-        `retry_safety=${preCheck.action}: ${preCheck.reason}`,
-      );
-    }
-
-    let result: SpendContractResult;
-    try {
-      result = await this.requestSpend(spendArgs);
-    } catch (e) {
-      // After an ambiguous RPC error or timeout, perform a read-only lookup and
-      // evaluate retry safety. Never auto-retry or generate a replacement ID.
-      let postRecord: RequestRecord | null = null;
-      try {
-        postRecord = await this.getRequestByClientId(clientRequestId);
-      } catch {
-        postRecord = null;
+    // F02/F03: Resolve BOTH scopes read-only first, then acquire BOTH locks
+    // (`evm_sender` + `near_key`) ATOMICALLY in ONE SQLite transaction BEFORE
+    // Ethereum nonce selection, fee selection, NEAR nonce allocation, or signing.
+    let ownerToken: string | undefined;
+    let currentVersion = intentRecord?.version ?? 0;
+    let submittedToTransport = false;
+    const evmSenderScope = makeEvmSenderScope(11155111, derived.address);
+    let nearKeyScope: string | undefined;
+    if (this.intentStore && intentRecord) {
+      if (this.deps.nearRequestSpend === this.defaultNearRequestSpend) {
+        const keyStr = await this.resolveFckKey();
+        const keyPair = KeyPair.fromString(keyStr as never);
+        const publicKey = await new KeyPairSigner(keyPair).getPublicKey();
+        nearKeyScope = makeNearKeyScope(
+          this.opts.network,
+          this.opts.agentAccount,
+          publicKey.toString(),
+        );
       }
-      const postCheck = evaluateRetrySafety({
-        clientRequestId,
-        originalTxFinality: 'unknown',
-        conflictingTxPending: false,
-        requestRecord: postRecord,
-      });
-      const base = e instanceof Error ? e.message : String(e ?? 'unknown error');
-      throw new AgentFenceError(
-        'NETWORK',
-        `${base} | retry_safety=${postCheck.action}: ${postCheck.reason}`,
-      );
+      const lockScopes = nearKeyScope ? [evmSenderScope, nearKeyScope] : [evmSenderScope];
+      try {
+        const acquired = this.intentStore.acquireExecutionLock({
+          scopeKey: intentRecord.scopeKey,
+          expectedVersion: currentVersion,
+          lockScopes,
+          evmSenderScope,
+          ...(nearKeyScope ? { nearKeyScope } : {}),
+        });
+        ownerToken = acquired.ownerToken;
+        currentVersion = acquired.record.version;
+      } catch (e) {
+        throw new AgentFenceError('NETWORK', e instanceof Error ? e.message : String(e));
+      }
     }
 
-    if (result.decision === 'Blocked') {
-      return {
-        decision: 'Blocked',
-        reason: result.reason ?? undefined,
+    try {
+      const fees = await this.deps.getNonceAndFees(derived.address, this.evmRpcUrl);
+      const actualMaxFeeWei = fees.max_fee_per_gas * GAS_LIMIT;
+      if (activeGrant) {
+        try {
+          verifyPaymentAgainstGrant(activeGrant, {
+            intentId: intentId!,
+            network: this.opts.network,
+            contractAccount: this.opts.contractAccount,
+            agentAccount: this.opts.agentAccount,
+            destination,
+            amountWei: args.amountWei,
+            chainId: 11155111,
+            maxFeeWei: actualMaxFeeWei,
+          });
+        } catch (e) {
+          if (this.intentStore && intentRecord && ownerToken) {
+            this.intentStore.releaseExecutionLocks(intentRecord.scopeKey, ownerToken);
+          }
+          throw new AgentFenceError('FEE_CAP', e instanceof Error ? e.message : String(e));
+        }
+      }
+      if (!feeWithinCap(fees.max_fee_per_gas)) {
+        if (this.intentStore && intentRecord && ownerToken) {
+          this.intentStore.markFinalizedFailure({
+            scopeKey: intentRecord.scopeKey,
+            expectedVersion: currentVersion,
+            ownerToken,
+            lastError: `fee ${actualMaxFeeWei} exceeds MAX_FEE_WEI ${MAX_FEE_WEI}`,
+            nearFinality: 'failed',
+          });
+        }
+        throw new AgentFenceError(
+          'FEE_CAP',
+          `fee ${actualMaxFeeWei} exceeds MAX_FEE_WEI ${MAX_FEE_WEI}`,
+        );
+      }
+      const spendArgs = buildSpendArgs(
+        destination,
+        args.amountWei.toString(),
+        fees.nonce,
+        fees.max_fee_per_gas,
+        fees.max_priority_fee_per_gas,
         clientRequestId,
+      );
+
+      // Independently compute the unsigned EIP-1559 tx bytes and keccak256 hash
+      // locally so a rogue RPC or contract cannot substitute a different payload.
+      const localTx = buildUnsignedEvmTx(spendArgs);
+      const localUnsignedHex = localTx.unsignedTx.slice(2).toLowerCase();
+
+      const previewHash = (await this.callView(
+        'preview_payload',
+        spendArgs as unknown as Record<string, unknown>,
+      )) as string;
+
+      if (!previewHash || previewHash.toLowerCase() !== localTx.payloadHash) {
+        if (this.intentStore && intentRecord && ownerToken) {
+          this.intentStore.releaseExecutionLocks(intentRecord.scopeKey, ownerToken);
+        }
+        throw new AgentFenceError(
+          'PAYLOAD_MISMATCH',
+          `preview payload mismatch: preview ${previewHash} != local ${localTx.payloadHash}`,
+        );
+      }
+
+      // Check on-chain request record by stable client_request_id BEFORE signing so
+      // duplicate/in-flight/ambiguous requests are never re-submitted.
+      const existingRecord = await this.getRequestByClientId(clientRequestId);
+      if (existingRecord) {
+        const preCheck = evaluateRetrySafety({
+          clientRequestId,
+          originalTxFinality: 'unknown',
+          conflictingTxPending: false,
+          requestRecord: existingRecord,
+        });
+        if (this.intentStore && intentRecord && ownerToken) {
+          if (existingRecord.status === 'Signed') {
+            this.intentStore.markFinalizedSigned({
+              scopeKey: intentRecord.scopeKey,
+              expectedVersion: currentVersion,
+              ownerToken,
+              contractDecision: 'Allowed',
+              contractStatus: 'Signed',
+              nearFinality: 'succeeded',
+            });
+          } else {
+            this.intentStore.markAmbiguous({
+              scopeKey: intentRecord.scopeKey,
+              expectedVersion: currentVersion,
+              ownerToken,
+              lastError: preCheck.reason,
+              contractDecision: 'Allowed',
+              contractStatus: existingRecord.status,
+              nearFinality: 'unknown',
+            });
+          }
+        }
+        throw new AgentFenceError(
+          'NETWORK',
+          `retry_safety=${preCheck.action}: ${preCheck.reason}`,
+        );
+      }
+
+      let result: SpendContractResult;
+      try {
+        submittedToTransport = true;
+        const intentCtx =
+          this.intentStore && intentRecord && ownerToken
+            ? {
+                scopeKey: intentRecord.scopeKey,
+                intentId: intentRecord.intentId,
+                ownerToken,
+                expectedVersion: currentVersion,
+                evmSenderScope,
+                ...(nearKeyScope ? { nearKeyScope } : {}),
+                paramsHash: buildIntentParamsHash({
+                  destination,
+                  amountWei: args.amountWei.toString(),
+                  chainId: 11155111,
+                }),
+              }
+            : undefined;
+        result =
+          this.deps.nearRequestSpend === this.defaultNearRequestSpend
+            ? await this.requestSpendRpc(spendArgs, intentCtx)
+            : await this.requestSpend(spendArgs);
+      } catch (e) {
+        // After an ambiguous RPC error or timeout, perform a read-only lookup and
+        // evaluate retry safety. Never auto-retry or generate a replacement ID.
+        let postRecord: RequestRecord | null = null;
+        try {
+          postRecord = await this.getRequestByClientId(clientRequestId);
+        } catch {
+          postRecord = null;
+        }
+        const postCheck = evaluateRetrySafety({
+          clientRequestId,
+          originalTxFinality: 'unknown',
+          conflictingTxPending: false,
+          requestRecord: postRecord,
+        });
+        if (this.intentStore && intentRecord) {
+          const current = this.intentStore.getByScope(
+            this.opts.network,
+            this.opts.contractAccount,
+            this.opts.agentAccount,
+            intentRecord.intentId,
+          );
+          if (current && (current.state === 'SignedLocal' || current.state === 'Submitting' || current.state === 'Ambiguous')) {
+            try {
+              this.intentStore.markAmbiguous({
+                scopeKey: intentRecord.scopeKey,
+                expectedVersion: current.version,
+                lastError: e instanceof Error ? e.message : String(e),
+                contractDecision: postRecord ? 'Allowed' : current.contractDecision,
+                contractStatus: postRecord?.status ?? current.contractStatus,
+                nearFinality: current.nearFinality ?? 'unknown',
+              });
+            } catch {
+              // CAS conflict: newer reconciliation/writer already won; do not overwrite.
+            }
+          }
+        }
+        const base = e instanceof Error ? e.message : String(e ?? 'unknown error');
+        const txNote = this.lastRetainedNearTxHash ? ` [near_tx_hash=${this.lastRetainedNearTxHash}]` : '';
+        throw new AgentFenceError(
+          'NETWORK',
+          `${base}${txNote} | retry_safety=${postCheck.action}: ${postCheck.reason}`,
+        );
+      }
+
+      if (result.decision === 'Blocked') {
+        return {
+          decision: 'Blocked',
+          reason: result.reason ?? undefined,
+          clientRequestId,
+          intentId,
+          nearTxHash: this.lastRetainedNearTxHash ?? undefined,
+        };
+      }
+
+      if (
+        !result.payload_hash ||
+        result.payload_hash.toLowerCase() !== localTx.payloadHash
+      ) {
+        throw new AgentFenceError(
+          'PAYLOAD_MISMATCH',
+          `payload mismatch: on-chain ${result.payload_hash} != local ${localTx.payloadHash}`,
+        );
+      }
+
+      if (
+        result.unsigned_tx &&
+        result.unsigned_tx.toLowerCase().replace(/^0x/, '') !== localUnsignedHex
+      ) {
+        throw new AgentFenceError(
+          'PAYLOAD_MISMATCH',
+          'unsigned_tx mismatch between contract and locally reconstructed EIP-1559 tx',
+        );
+      }
+
+      const attached = this.deps.attachSignature(result, spendArgs);
+      const recovered = await this.deps.recoverSigner(
+        localTx.payloadHash,
+        attached,
+      );
+      if (recovered.toLowerCase() !== derived.address.toLowerCase()) {
+        throw new AgentFenceError(
+          'SIGNER_MISMATCH',
+          `signer mismatch: recovered ${recovered} != derived ${derived.address}`,
+        );
+      }
+
+      const out: PayResult = {
+        decision: 'Allowed',
+        clientRequestId,
+        intentId,
+        nearTxHash: this.lastRetainedNearTxHash ?? undefined,
+        payloadHash: localTx.payloadHash,
+        signedTx: attached.signedTx,
       };
+      if (args.broadcast) {
+        const { hash, status, blockNumber } = await this.deps.broadcastSepolia(
+          attached.signedTx,
+        );
+        out.txHash = hash;
+        out.receiptStatus = status === 'success' ? 'success' : 'reverted';
+        out.blockNumber = blockNumber.toString();
+        out.etherscanUrl = `https://sepolia.etherscan.io/tx/${hash}`;
+      }
+      return out;
+    } catch (err) {
+      // Only release ownership if we have NOT handed off to signing/submission.
+      if (!submittedToTransport && this.intentStore && intentRecord && ownerToken) {
+        try {
+          this.intentStore.releaseExecutionLocks(intentRecord.scopeKey, ownerToken);
+        } catch {
+          // Ignore if already released by a specific error path above.
+        }
+      }
+      throw err;
     }
-
-    if (
-      !result.payload_hash ||
-      result.payload_hash.toLowerCase() !== localTx.payloadHash
-    ) {
-      throw new AgentFenceError(
-        'PAYLOAD_MISMATCH',
-        `payload mismatch: on-chain ${result.payload_hash} != local ${localTx.payloadHash}`,
-      );
-    }
-
-    if (
-      result.unsigned_tx &&
-      result.unsigned_tx.toLowerCase().replace(/^0x/, '') !== localUnsignedHex
-    ) {
-      throw new AgentFenceError(
-        'PAYLOAD_MISMATCH',
-        'unsigned_tx mismatch between contract and locally reconstructed EIP-1559 tx',
-      );
-    }
-
-    const attached = this.deps.attachSignature(result, spendArgs);
-    const recovered = await this.deps.recoverSigner(
-      localTx.payloadHash,
-      attached,
-    );
-    if (recovered.toLowerCase() !== derived.address.toLowerCase()) {
-      throw new AgentFenceError(
-        'SIGNER_MISMATCH',
-        `signer mismatch: recovered ${recovered} != derived ${derived.address}`,
-      );
-    }
-
-    const out: PayResult = {
-      decision: 'Allowed',
-      clientRequestId,
-      payloadHash: localTx.payloadHash,
-      signedTx: attached.signedTx,
-    };
-    if (args.broadcast) {
-      const { hash, status, blockNumber } = await this.deps.broadcastSepolia(
-        attached.signedTx,
-      );
-      out.txHash = hash;
-      out.receiptStatus = status === 'success' ? 'success' : 'reverted';
-      out.blockNumber = blockNumber.toString();
-      out.etherscanUrl = `https://sepolia.etherscan.io/tx/${hash}`;
-    }
-    return out;
   }
 }
 

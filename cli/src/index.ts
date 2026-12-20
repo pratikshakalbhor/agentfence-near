@@ -6,7 +6,10 @@ import { Command } from 'commander';
 import readline from 'node:readline/promises';
 import {
   AgentFence,
+  defaultIntentDbPath,
   formatBroadcastObservation,
+  loadPaymentGrantRegistryFile,
+  makeIntentScopeKey,
   parseLosslessJson,
   isProposalStale,
   buildProposeRegisterAgentCall,
@@ -177,6 +180,8 @@ function fence(): AgentFence {
     agentKeyFile: fckFile,
     evmRpcUrl: config.evmRpcUrl,
     nearRpcUrls: config.nearRpcUrls,
+    submissionRpcUrl: process.env.NEAR_SUBMISSION_RPC_URL || undefined,
+    intentDbPath: process.env.AGENTFENCE_INTENT_DB || defaultIntentDbPath(),
   });
 }
 
@@ -656,39 +661,111 @@ program
 
 program
   .command('pay <to> <amountWei>')
-  .description('Pay a destination (SDK, function-call key only; V2 requires --request-id)')
+  .description('Pay a destination (trusted operator CLI; V2 requires --request-id and --intent-id; optional --grant-file)')
   .requiredOption('--request-id <id>', 'mandatory unique client_request_id ([A-Za-z0-9._:-]{1,128})')
+  .requiredOption('--intent-id <id>', 'mandatory trusted business payment-intent ID (e.g. invoice:1042)')
+  .option('--grant-file <path>', 'optional structured payment-grant registry JSON (enforces max_fee_wei & parameter binding)')
   .option('--broadcast', 'broadcast the signed Sepolia transaction')
   .action(
     async (
       to: string,
       amountWei: string,
-      options: { requestId: string; broadcast?: boolean },
+      options: { requestId: string; intentId: string; grantFile?: string; broadcast?: boolean },
     ) => {
-      const api = requireApi();
-      const result = await api.pay({
-        to,
-        amountWei: BigInt(amountWei),
-        clientRequestId: options.requestId,
-        broadcast: options.broadcast === true,
+      const fckFile = process.env.AGENT_FCK_KEY_FILE;
+      if (!fckFile) throw new Error('AGENT_FCK_KEY_FILE is required (path outside the repo)');
+      if (!config.contractAccount || !config.agentAccount) {
+        throw new Error('CONTRACT_ACCOUNT and AGENT_ACCOUNT env vars are required');
+      }
+      const grantFile = options.grantFile ?? process.env.INTENT_REGISTRY_FILE;
+      const grantRegistry = grantFile ? loadPaymentGrantRegistryFile(grantFile) : undefined;
+      const api = new AgentFence({
+        network: 'testnet',
+        contractAccount: config.contractAccount,
+        agentAccount: config.agentAccount,
+        agentKeyFile: fckFile,
+        evmRpcUrl: config.evmRpcUrl,
+        nearRpcUrls: config.nearRpcUrls,
+        submissionRpcUrl: process.env.NEAR_SUBMISSION_RPC_URL || undefined,
+        intentDbPath: process.env.AGENTFENCE_INTENT_DB || defaultIntentDbPath(),
+        ...(grantRegistry ? { grantRegistry, requireGrant: true } : {}),
       });
-      console.log(
-        JSON.stringify(
-          {
-            decision: result.decision,
-            clientRequestId: result.clientRequestId,
-            reason: result.reason,
-            payloadHash: result.payloadHash,
-            txHash: result.txHash,
-            receiptStatus: result.receiptStatus,
-            blockNumber: result.blockNumber,
-            etherscanUrl: result.etherscanUrl,
-          },
-          null,
-          2,
-        ),
-      );
+      try {
+        const result = await api.pay({
+          to,
+          amountWei: BigInt(amountWei),
+          clientRequestId: options.requestId,
+          intentId: options.intentId,
+          broadcast: options.broadcast === true,
+        });
+        console.log(
+          JSON.stringify(
+            {
+              decision: result.decision,
+              intentId: result.intentId,
+              clientRequestId: result.clientRequestId,
+              nearTxHash: result.nearTxHash,
+              reason: result.reason,
+              payloadHash: result.payloadHash,
+              txHash: result.txHash,
+              receiptStatus: result.receiptStatus,
+              blockNumber: result.blockNumber,
+              etherscanUrl: result.etherscanUrl,
+            },
+            null,
+            2,
+          ),
+        );
+      } finally {
+        api.closeIntentStore();
+      }
     },
   );
+
+program
+  .command('intent-status <intentId>')
+  .description('Read local SQLite payment-intent state and immutable attempt history (never mutates active submissions)')
+  .action((intentId: string) => {
+    const api = requireApi();
+    try {
+      const store = api.getIntentStore();
+      const scopeKey = makeIntentScopeKey('testnet', config.contractAccount, config.agentAccount, intentId);
+      const rec = store?.getByScope('testnet', config.contractAccount, config.agentAccount, intentId) ?? null;
+      const attempts = rec && store ? store.getAttempts(scopeKey) : [];
+      console.log(JSON.stringify({ intent: rec, attempts }, null, 2));
+    } finally {
+      api.closeIntentStore();
+    }
+  });
+
+program
+  .command('recover-intent <intentId>')
+  .description('Explicit operator recovery for one stopped SignedLocal/Submitting intent (keeps locks held; never authorizes resubmit)')
+  .requiredOption('--confirm-stopped', 'confirm that the original execution process has completely stopped')
+  .action((intentId: string, options: { confirmStopped: boolean }) => {
+    const api = requireApi();
+    try {
+      const store = api.getIntentStore();
+      if (!store) throw new Error('intent store is not configured');
+      const scopeKey = makeIntentScopeKey('testnet', config.contractAccount, config.agentAccount, intentId);
+      const recovered = store.recoverInterruptedSubmission(scopeKey, options.confirmStopped === true);
+      console.log(JSON.stringify(recovered, null, 2));
+    } finally {
+      api.closeIntentStore();
+    }
+  });
+
+program
+  .command('reconcile <intentId>')
+  .description('Read-only multi-RPC reconciliation for an unresolved payment intent (never resubmits)')
+  .action(async (intentId: string) => {
+    const api = requireApi();
+    try {
+      const result = await api.reconcileIntent(intentId);
+      console.log(JSON.stringify(result, null, 2));
+    } finally {
+      api.closeIntentStore();
+    }
+  });
 
 await program.parseAsync(process.argv);

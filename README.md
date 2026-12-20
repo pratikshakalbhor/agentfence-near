@@ -2,7 +2,7 @@
 
 **The agent can ask. The contract decides.**
 
-A policy-enforced treasury for AI agents on NEAR using **NEAR Chain Signatures** (MPC) for cross-chain Ethereum **Sepolia** transfers. The agent holds only a restricted NEAR function-call key limited to `request_spend`. A smart contract enforces spending rules, replay protection, strict sequential nonces, conservative MPC accounting, and timelocked V2 governance before asking `v1.signer-prod.testnet` to sign an EIP-1559 transaction built inside the contract.
+A policy-enforced treasury for AI agents on NEAR using **NEAR Chain Signatures** (MPC) for cross-chain Ethereum **Sepolia** transfers. Deployment configures the agent with a restricted NEAR function-call key scoped to `request_spend` (live negative authorization probes on testnet have not been executed). A smart contract enforces spending rules, replay protection, strict sequential nonces, conservative MPC accounting, and timelocked V2 governance before asking `v1.signer-prod.testnet` to sign an EIP-1559 transaction built inside the contract.
 
 > **Status notice:** AgentFence is a **testnet prototype / security-engineering project**, not audited production software. **Signing does not prove Ethereum settlement.**
 
@@ -94,7 +94,7 @@ flowchart LR
 | `set_nonce_floor` | Yes | No | No | No | Monotonic floor only; does not invalidate prior signatures |
 | `prune_invalidated(limit)` | Yes | Yes | **Yes** | No | Maintenance-only; deletes only provably stale proposals (`limit` ≤ 32) |
 | `request_spend` | — | — | — | **Yes** | Restricted FCK method only |
-| `report_broadcast` | Yes | No | No | Agent account* | Records unverified observation only (*blocked by restricted `request_spend`-only FCK) |
+| `report_broadcast` | Yes | No | No | Agent account* | Records unverified observation only (*source allows agent account; configured `request_spend`-only FCK is expected to block it, live negative testnet probe not executed) |
 
 ### Storage bounds & invalidation rules
 
@@ -186,16 +186,37 @@ No private keys, signature scalars, or raw signed Ethereum transaction payloads 
 
 ---
 
-## Ambiguous Transaction & Retry Policy (SDK)
+## Three Replay Layers & Phase 3B Submission Safety (SDK)
 
-`evaluateRetrySafety(...)` is wired directly into `AgentFence.pay()` (so SDK `pay`, CLI `pay`, MCP `pay`, and `agent/` all inherit it):
+1. **Transport-level:** deterministic NEAR `txHash` retained **before** submission + cross-process monotonic NEAR access-key nonce (`near_key_nonces`, distinct from `evm_nonce`).
+2. **Contract-level:** `(agent_id, client_request_id)` + `params_hash` + strict sequential `evm_nonce`.
+3. **Business-level:** trusted host/operator-issued `intent_id` persisted in Node's built-in `node:sqlite` (`~/.agentfence/payment-intents.sqlite`, WAL + `synchronous=FULL` + `PRAGMA quick_check`).
 
-1. **Pre-flight check:** Before calling `request_spend`, `pay()` queries `getRequestByClientId(clientRequestId)`. Existing `Signing`, `SigningAmbiguous`, or `Signed` records stop immediately (`retry_safety=stop_in_flight|stop_ambiguous|use_existing`).
-2. **Pre-processing RPC failover only:** `requestSpendRpc` fails over only on clearly rejected pre-processing errors (`429`, `503`, `ENOTFOUND`, `EAI_AGAIN`, `ECONNREFUSED`), never on timeouts/aborts/resets.
-3. **Post-failure lookup:** After an ambiguous `request_spend` error or timeout, `pay()` performs a read-only `getRequestByClientId(clientRequestId)` lookup, evaluates `evaluateRetrySafety(...)`, and stops without retrying or generating a replacement ID.
-4. **Manual retry rule:** A missing record alone does **NOT** prove failure (`stop_unknown`). Explicit manual retry reusing the **exact same `clientRequestId`, nonce, and parameters** is permitted only once finalized status confirms `failed`, no conflicting transaction is pending, and no request record exists.
-
-Note: `agent/src/agent.ts` uses Anthropic's `toolUse.id` (stable within a tool call; a new LLM turn would receive a new ID), and `agent/src/demo-injection.ts` uses `Date.now()` per scenario run. See [`docs/architecture.md`](docs/architecture.md) for the full V2 architecture.
+- **Zero automatic submission retries & redirect rejection:** Read-only RPC views may fail over across `NEAR_RPC_URLS`. Transaction submission (`send_tx`) uses a dedicated zero-retry transport (`retries: 0`) with explicit **`redirect: 'error'`** (HTTP `301`/`302`/`303`/`307`/`308` rejected without re-POSTing), bypassing `near-api-js`'s default 12 provider retries and 10 `signAndSendTransaction` re-sign retries.
+- **Structured trusted payment grants (F01):** Bare `TRUSTED_INTENT_IDS` ID-only authorization is **disabled**. Autonomous execution (`mcp/`, `agent/src/agent.ts`) requires `INTENT_REGISTRY_FILE` containing structured grants with **mandatory `max_fee_wei`**:
+  ```json
+  [
+    {
+      "intent_id": "invoice:1042",
+      "network": "testnet",
+      "contract_account": "af-b11-c-324e52e8.testnet",
+      "agent_account": "af-b11-a-324e52e8.testnet",
+      "destination": "0x1111111111111111111111111111111111111111",
+      "amount_wei": "1000000000000000",
+      "chain_id": 11155111,
+      "max_fee_wei": "50000000000000"
+    }
+  ]
+  ```
+  Validated at the shared SDK `AgentFence.pay()` boundary before nonce selection or signing (file-backed registries are **reloaded on every `pay()` call**, one immutable frozen snapshot is used throughout execution, and actual `max_fee_per_gas * 21000 <= max_fee_wei` is verified before signing).
+- **Atomic dual-scope locks & CAS ownership (F02/F03):** Before Ethereum nonce selection, fee selection, NEAR access-key nonce allocation, or signing, `pay()` atomically acquires **BOTH** `evm_sender:<chainId>|<addr>` and `near_key:<network>|<agent>|<pubkey>` in one SQLite transaction (no partial lock on failure). Every transition uses `owner_token` + monotonic `version` compare-and-set. Locks release only on definitive terminal states (`FinalizedSigned`, `FinalizedBlocked`, `FinalizedFailure`); `Ambiguous` retains locks indefinitely (permanent ambiguity trades availability for safety). Startup **never** sweeps active `Submitting` rows — recovery requires explicit `agentfence recover-intent <intentId> --confirm-stopped` (keeps locks held).
+- **Outcome classification, strict migration & disabled manual retry (F04):** Separates `state`, `near_finality`, `receipt_summary`, `contract_decision` (`Allowed`/`Blocked`), `contract_status` (`Signing`/`Signed`/`SigningAmbiguous`), and `evm_settlement` (`unverified`). Distinct terminal states: `FinalizedSigned` (`Allowed` + `Signed`), `FinalizedBlocked` (explicit `Blocked`, no signature), and `FinalizedFailure` (definitive failure without signing). Conflicting evidence, missing records, or mixed receipts stay `Ambiguous`. `payment_attempts` retains every historical attempt's `near_tx_hash`. **Manual retry transitions are disabled in this release** (all three terminal states are irreversible; `authorizeManualRetry()` always throws). Existing v1 SQLite DBs create a consistent `VACUUM INTO` backup snapshot and migrate atomically to v2 (`PRAGMA user_version = 2`); legacy `FinalizedSuccess` maps to `FinalizedSigned` only with consistent `Signed` + `succeeded` evidence (incomplete/contradictory records migrate to `Ambiguous`).
+- **SQLite security & deployment scope (F06):** Default DB lives outside the repo (`~/.agentfence/payment-intents.sqlite`). On POSIX, directory is `0700` and DB is pre-created `0600` before opening (no `process.umask()`); `-wal`, `-shm`, and migration backups are checked for `0600`. On Windows, owner-only permissions are **not enforced** (`"Owner-only permissions not enforced on this platform."`) — configure NTFS ACLs manually via `icacls` for the intent directory, grant registry, DB, sidecars, and migration backups: `icacls "$env:USERPROFILE\.agentfence" /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F"`. Requires **Node 22+** (`node:sqlite` emits `ExperimentalWarning: SQLite`). **Single-host shared-DB coordination only** — separate DB files or hosts do NOT provide global deduplication, and external signing-key use bypasses local locks.
+- **Breaking client schema changes (Phase 3B.1):**
+  - `agentfence pay` requires `--intent-id <INTENT_ID>` and `--request-id <ID>` (optional `--grant-file <path>`; CLI acts as trusted operator interface). Added `agentfence intent-status <intentId>`, `agentfence reconcile <intentId>` (read-only; never submits), and `agentfence recover-intent <intentId> --confirm-stopped`.
+  - MCP `pay` requires structured grants via `INTENT_REGISTRY_FILE` (reloaded on every `pay` call; rejects `TRUSTED_INTENT_IDS`) while preserving **exact 6-tool equality**.
+  - `agent/src/agent.ts` requires `INTENT_REGISTRY_FILE` (reloaded on every `pay()` call) and `INTENT_ID` (never `toolUse.id`). `demo-injection.ts` uses reproducible `demo-v2-scenario-*` keys.
+- **Trust boundary & FCK status:** Client-side persistence and grants cannot stop an adversary who directly controls the restricted FCK and calls NEAR RPC bypassing SDK/MCP. Contract source restricts admin/policy methods to owner/guardian, and deployment docs attach a `request_spend`-only FCK; however, **live negative authorization probes on testnet (e.g., attempting `report_broadcast` or admin calls with the FCK) have not been executed** and remain unverified. Not production-ready; no guaranteed Ethereum settlement, no exactly-once payment claim, no formal verification, and no global deduplication. See [`docs/architecture.md`](docs/architecture.md).
 
 ---
 
@@ -267,8 +288,11 @@ agentfence propose-owner <NEW_OWNER>
 agentfence cancel-owner
 agentfence accept-owner [--signer-env PENDING_OWNER_ACCOUNT]
 
-# Agent spend (FCK only)
-agentfence pay <0xADDR> <AMOUNT_WEI> --request-id <ID> [--broadcast]
+# Agent spend (FCK only; trusted operator CLI)
+agentfence pay <0xADDR> <AMOUNT_WEI> --request-id <ID> --intent-id <INTENT_ID> [--grant-file <PATH>] [--broadcast]
+agentfence intent-status <INTENT_ID>
+agentfence reconcile <INTENT_ID>
+agentfence recover-intent <INTENT_ID> --confirm-stopped
 ```
 
 > **Note on `governance-events`:** This command performs **transaction-based historical inspection** of finalized `EVENT_JSON:` receipts filtered to `CONTRACT_ACCOUNT`, deduplicated by `(receipt_id, log_index)`, with failed receipts explicitly labeled `"Receipt failed — event not applied."` It is **NOT** continuous monitoring or automatic guardian alerting.

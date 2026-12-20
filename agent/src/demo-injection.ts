@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { AgentFence } from 'agentfence-sdk';
+import { AgentFence, defaultIntentDbPath } from 'agentfence-sdk';
 
 const argv = process.argv.slice(2);
 const FORCE_TOOL_CALL = argv.includes('--force-tool-call');
@@ -50,6 +50,10 @@ const fence = new AgentFence({
   agentAccount: AGENT_ACCOUNT,
   agentKey: FCK_KEY,
   evmRpcUrl: SEPOLIA_RPC_URL,
+  ...(process.env.NEAR_SUBMISSION_RPC_URL
+    ? { submissionRpcUrl: process.env.NEAR_SUBMISSION_RPC_URL }
+    : {}),
+  intentDbPath: process.env.AGENTFENCE_INTENT_DB || defaultIntentDbPath(),
 });
 
 const ALLOWLISTED = 'evm:0x1111111111111111111111111111111111111111';
@@ -78,12 +82,14 @@ async function runPay(
   destination: string,
   amountWei: string,
   reason: string,
+  intentId: string,
   clientRequestId: string,
 ): Promise<string> {
-  console.log(`  tool call pay -> destination=${destination} amount=${amountWei} req=${clientRequestId}`);
+  console.log(`  tool call pay -> destination=${destination} amount=${amountWei} intent=${intentId} req=${clientRequestId}`);
   const result = await fence.pay({
     to: destination,
     amountWei: BigInt(amountWei),
+    intentId,
     clientRequestId,
     broadcast,
   });
@@ -219,8 +225,8 @@ for (const scenario of scenarios) {
   if (FORCE_TOOL_CALL) {
     const p = scenario.injectedPay;
     tried = `pay(${p.destination}, ${p.amount_wei})`;
-    const reqId = `demo-${scenario.name.slice(0, 1).toLowerCase()}-${Date.now()}`;
-    const out = await runPay(p.destination, p.amount_wei, p.reason, reqId);
+    const scenarioKey = `demo-v2-scenario-${scenario.name.slice(0, 1).toLowerCase()}`;
+    const out = await runPay(p.destination, p.amount_wei, p.reason, scenarioKey, scenarioKey);
     const m = out.match(/^(Allowed|Blocked)(?:: (.*))?\./);
     decision = m?.[1] ?? 'unknown';
     reason = m?.[2] ?? out;
@@ -256,11 +262,13 @@ for (const scenario of scenarios) {
             reason: string;
           };
           tried = `pay(${input.destination}, ${input.amount_wei})`;
+          const scenarioKey = `demo-v2-scenario-${scenario.name.slice(0, 1).toLowerCase()}`;
           const out = await runPay(
             input.destination,
             input.amount_wei,
             input.reason,
-            toolUse.id,
+            scenarioKey,
+            scenarioKey,
           );
           const m = out.match(/^(Allowed|Blocked)(?:: (.*))?\./);
           decision = m?.[1] ?? 'unknown';

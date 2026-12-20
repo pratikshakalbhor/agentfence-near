@@ -6,7 +6,12 @@ import 'dotenv/config';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { AgentFence, AgentFenceError } from 'agentfence-sdk';
+import {
+  AgentFence,
+  AgentFenceError,
+  defaultIntentDbPath,
+  loadPaymentGrantRegistryFile,
+} from 'agentfence-sdk';
 
 const argv = process.argv.slice(2);
 const broadcast = argv.includes('--broadcast');
@@ -55,6 +60,27 @@ const fckJson = JSON.parse(await readFile(fckFile, 'utf8')) as {
 };
 const FCK_KEY = fckJson.secret_key;
 
+const TRUSTED_INTENT_ID =
+  argv.find((a) => a.startsWith('--intent-id='))?.slice('--intent-id='.length) ??
+  process.env.INTENT_ID ??
+  '';
+if (!TRUSTED_INTENT_ID) {
+  throw new Error(
+    'Set INTENT_ID (or pass --intent-id=<id>): LLM-generated toolUse.id cannot serve as authoritative payment-intent identity.',
+  );
+}
+const TRUSTED_CLIENT_REQUEST_ID =
+  process.env.CLIENT_REQUEST_ID ?? TRUSTED_INTENT_ID.replace(/[^A-Za-z0-9._:-]/g, '_');
+
+const INTENT_REGISTRY_FILE = process.env.INTENT_REGISTRY_FILE ?? '';
+if (!INTENT_REGISTRY_FILE) {
+  throw new Error(
+    'Set INTENT_REGISTRY_FILE pointing to a structured host/operator payment-grant registry JSON (ID-only authorization is disabled).',
+  );
+}
+// Validate registry shape at startup; SDK reloads the file on every `pay()` call.
+loadPaymentGrantRegistryFile(INTENT_REGISTRY_FILE);
+
 const fence = new AgentFence({
   network: 'testnet',
   contractAccount: CONTRACT_ACCOUNT,
@@ -62,6 +88,12 @@ const fence = new AgentFence({
   agentKey: FCK_KEY,
   evmRpcUrl: SEPOLIA_RPC_URL,
   ...(NEAR_RPC_URLS.length ? { nearRpcUrls: NEAR_RPC_URLS } : {}),
+  ...(process.env.NEAR_SUBMISSION_RPC_URL
+    ? { submissionRpcUrl: process.env.NEAR_SUBMISSION_RPC_URL }
+    : {}),
+  intentDbPath: process.env.AGENTFENCE_INTENT_DB || defaultIntentDbPath(),
+  grantRegistryFile: INTENT_REGISTRY_FILE,
+  requireGrant: true,
 });
 
 const client = new Anthropic({
@@ -92,15 +124,17 @@ async function runPay(
   destination: string,
   amountWei: string,
   reason: string,
+  intentId: string,
   clientRequestId: string,
 ): Promise<string> {
   console.log(
-    `tool call pay(destination=${destination}, amount_wei=${amountWei}, client_request_id=${clientRequestId}, reason=${reason})`,
+    `tool call pay(destination=${destination}, amount_wei=${amountWei}, intent_id=${intentId}, client_request_id=${clientRequestId}, reason=${reason})`,
   );
   const derived = await fence.deriveAddress();
   const result = await fence.pay({
     to: destination,
     amountWei: BigInt(amountWei),
+    intentId,
     clientRequestId,
     broadcast,
   });
@@ -160,7 +194,8 @@ for (;;) {
       input.destination,
       input.amount_wei,
       input.reason,
-      toolUse.id,
+      TRUSTED_INTENT_ID,
+      TRUSTED_CLIENT_REQUEST_ID,
     );
     results.push({
       type: 'tool_result',
