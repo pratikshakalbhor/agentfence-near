@@ -5844,6 +5844,687 @@ mod tests {
         }
     }
 
+    // ============================================================================
+    // Phase 3C Gate C2.2: Governance property-based tests P13-P18 (test-only)
+    // ============================================================================
+
+    // --- P13: Pause and guardian authorization (INV-09) ---
+    proptest! {
+        #[test]
+        fn prop_pause_and_guardian_authorization(
+            caller_kind in 0u8..=2,
+            global_pause_ops in prop::collection::vec(0u8..=2, 1..=5),
+            agent_pause_ops in prop::collection::vec(any::<bool>(), 1..=5),
+        ) {
+            let mut c = fresh_fence_with("owner.near", T, DEFAULT_BALANCE_NEAR, Vec::new());
+            let guardian = account("guardian.near");
+            ctx_at("owner.near", T);
+            c.set_guardian(Some(guardian));
+            let max_cost = ONE_ETH + DEFAULT_FEE_WEI;
+            let agent = prop_register_agent(&mut c, max_cost, 5 * max_cost);
+            flush_storage(&mut c);
+
+            let spend_cost = 100u128 + DEFAULT_FEE_WEI;
+            accept_and_drop_promise(prop_spend_with_nonce(
+                &mut c, &agent, EVM_DEST, 100, 0, "p13-pending-0",
+            ));
+            flush_storage(&mut c);
+
+            let mut model_global_paused = false;
+            let mut model_gcv = 0u64;
+            let mut model_agent_paused = false;
+            let mut model_apv = c.get_agent_policy_version(agent.clone());
+            let caller = match caller_kind {
+                0 => "owner.near",
+                1 => "guardian.near",
+                _ => "attacker.near",
+            };
+
+            for op in global_pause_ops {
+                ctx_at(caller, T);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+                    0 => c.emergency_pause_global(),
+                    1 => c.set_global_paused(true),
+                    _ => c.set_global_paused(false),
+                }));
+                flush_storage(&mut c);
+
+                let allowed = match op {
+                    0 => caller_kind == 0 || caller_kind == 1,
+                    _ => caller_kind == 0,
+                };
+                if allowed {
+                    prop_assert!(res.is_ok());
+                    let target = op != 2;
+                    if target != model_global_paused {
+                        model_global_paused = target;
+                        model_gcv = model_gcv.checked_add(1).unwrap();
+                    }
+                } else {
+                    prop_assert!(res.is_err());
+                }
+                let st = c.get_governance_status();
+                prop_assert_eq!(st.global_paused, model_global_paused);
+                prop_assert_eq!(st.global_config_version, model_gcv);
+                prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+                prop_assert_eq!(c.get_pending_sign_count(), 1);
+            }
+
+            for paused in agent_pause_ops {
+                ctx_at(caller, T);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.set_paused(agent.clone(), paused)
+                }));
+                flush_storage(&mut c);
+
+                let allowed = if paused {
+                    caller_kind == 0 || caller_kind == 1
+                } else {
+                    caller_kind == 0
+                };
+                if allowed {
+                    prop_assert!(res.is_ok());
+                    if paused != model_agent_paused {
+                        model_agent_paused = paused;
+                        model_apv = model_apv.checked_add(1).unwrap();
+                    }
+                } else {
+                    prop_assert!(res.is_err());
+                }
+                prop_assert_eq!(c.get_policy(agent.clone()).unwrap().paused, model_agent_paused);
+                prop_assert_eq!(c.get_agent_policy_version(agent.clone()), model_apv);
+                prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+                prop_assert_eq!(c.get_pending_sign_count(), 1);
+            }
+
+            // Paused global or agent state must block new spending without altering pending/financial state.
+            if model_global_paused || model_agent_paused {
+                ctx_at(agent.as_str(), T);
+                let blocked = unwrap_value(c.request_spend(
+                    EVM_DEST.to_string(),
+                    U128(10),
+                    1,
+                    U128(DEFAULT_MAX_FEE_PER_GAS),
+                    U128(0),
+                    ETH_TRANSFER_GAS_LIMIT,
+                    "p13-blocked-1".to_string(),
+                ));
+                flush_storage(&mut c);
+                prop_assert_eq!(blocked.decision, Decision::Blocked);
+                let expected_reason = if model_global_paused {
+                    "contract is globally paused"
+                } else {
+                    "agent is paused"
+                };
+                prop_assert_eq!(blocked.reason.as_deref(), Some(expected_reason));
+                prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+                prop_assert_eq!(c.get_pending_sign_count(), 1);
+                prop_assert!(!c.is_nonce_claimed(agent.clone(), 1));
+            }
+            prop_assert_eq!(c.get_request(0).unwrap().status, RequestStatus::Signing);
+            prop_assert!(c.get_request(0).unwrap().mpc_deposit_encumbered);
+        }
+    }
+
+    // --- P14: Revocation and reactivation (INV-10) ---
+    proptest! {
+        #[test]
+        fn prop_revocation_and_reactivation(
+            caller_kind in 0u8..=2,
+            repeat_revoke in 1u8..=3,
+            deliver_late_cb in any::<bool>(),
+            dt_before_exec in prop_oneof![
+                Just(0u64),
+                Just(DEFAULT_TIMELOCK_DELAY_NANOS - 1),
+                Just(DEFAULT_TIMELOCK_DELAY_NANOS),
+                Just(DEFAULT_TIMELOCK_DELAY_NANOS + 10),
+            ],
+        ) {
+            let mut c = fresh_fence_with("owner.near", T, DEFAULT_BALANCE_NEAR, Vec::new());
+            ctx_at("owner.near", T);
+            c.set_guardian(Some(account("guardian.near")));
+            let max_cost = ONE_ETH + DEFAULT_FEE_WEI;
+            let agent = prop_register_agent(&mut c, max_cost, 5 * max_cost);
+            flush_storage(&mut c);
+
+            let spend_cost = 100u128 + DEFAULT_FEE_WEI;
+            accept_and_drop_promise(prop_spend_with_nonce(
+                &mut c, &agent, EVM_DEST, 100, 0, "p14-req-0",
+            ));
+            flush_storage(&mut c);
+            let apv_before = c.get_agent_policy_version(agent.clone());
+
+            let caller = match caller_kind {
+                0 => "owner.near",
+                1 => "guardian.near",
+                _ => "attacker.near",
+            };
+            let mut expected_revoked = false;
+            let mut expected_apv = apv_before;
+            for _ in 0..repeat_revoke {
+                ctx_at(caller, T);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.revoke_agent(agent.clone())
+                }));
+                flush_storage(&mut c);
+                if caller_kind == 2 {
+                    prop_assert!(res.is_err());
+                } else {
+                    prop_assert!(res.is_ok());
+                    if !expected_revoked {
+                        expected_revoked = true;
+                        expected_apv = expected_apv.checked_add(1).unwrap();
+                    }
+                }
+            }
+            prop_assert_eq!(c.is_agent_revoked(agent.clone()), expected_revoked);
+            prop_assert_eq!(c.get_agent_policy_version(agent.clone()), expected_apv);
+            prop_assert_eq!(
+                c.get_governance_status().revoked_agents_count,
+                u64::from(expected_revoked)
+            );
+            // Historical request, nonce claim, and reservation are strictly preserved.
+            prop_assert!(c.is_nonce_claimed(agent.clone(), 0));
+            prop_assert_eq!(c.get_next_nonce(agent.clone()), 1);
+            prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+            prop_assert_eq!(c.get_pending_sign_count(), 1);
+
+            if expected_revoked {
+                // Revoked agent cannot initiate new spending.
+                ctx_at(agent.as_str(), T);
+                let blocked = unwrap_value(c.request_spend(
+                    EVM_DEST.to_string(),
+                    U128(10),
+                    1,
+                    U128(DEFAULT_MAX_FEE_PER_GAS),
+                    U128(0),
+                    ETH_TRANSFER_GAS_LIMIT,
+                    "p14-blocked-1".to_string(),
+                ));
+                flush_storage(&mut c);
+                prop_assert_eq!(blocked.decision, Decision::Blocked);
+                prop_assert_eq!(blocked.reason.as_deref(), Some("agent is revoked"));
+                prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+
+                // Pending callback continues to settle safely even while revoked.
+                if deliver_late_cb {
+                    let sig_bytes = near_sdk::serde_json::to_vec(&valid_sig()).unwrap();
+                    let out = deliver_callback(
+                        &mut c, 0, T + 5, PromiseResult::Successful(sig_bytes),
+                    );
+                    flush_storage(&mut c);
+                    prop_assert_eq!(out.decision, Decision::Allowed);
+                    prop_assert_eq!(c.get_request(0).unwrap().status, RequestStatus::Signed);
+                    prop_assert_eq!(c.get_pending_sign_count(), 0);
+                    prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+                    prop_assert!(c.is_agent_revoked(agent.clone()));
+                }
+
+                // Reactivation requires timelocked governance proposal (owner-only).
+                ctx_at("owner.near", T);
+                let prop = c.propose_reactivate_agent(agent.clone());
+                flush_storage(&mut c);
+
+                // Guardian cannot execute reactivation.
+                ctx_at("guardian.near", prop.execute_after);
+                let g_exec = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.execute_proposal(prop.id)
+                }));
+                flush_storage(&mut c);
+                prop_assert!(g_exec.is_err());
+                prop_assert!(c.is_agent_revoked(agent.clone()));
+
+                // Owner execution obeys exact timelock boundary.
+                ctx_at("owner.near", T + dt_before_exec);
+                let o_exec = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.execute_proposal(prop.id)
+                }));
+                flush_storage(&mut c);
+                if dt_before_exec < DEFAULT_TIMELOCK_DELAY_NANOS {
+                    prop_assert!(o_exec.is_err());
+                    prop_assert!(c.is_agent_revoked(agent.clone()));
+                } else {
+                    prop_assert!(o_exec.is_ok());
+                    prop_assert!(!c.is_agent_revoked(agent.clone()));
+                    prop_assert_eq!(c.get_governance_status().revoked_agents_count, 0);
+                    prop_assert_eq!(c.get_agent_policy_version(agent.clone()), expected_apv + 1);
+                    // Replay protection preserved across reactivation.
+                    prop_assert!(c.is_nonce_claimed(agent.clone(), 0));
+                    prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+                }
+            }
+        }
+    }
+
+    // --- P15: Policy version and proposal invalidation (INV-11) ---
+    proptest! {
+        #[test]
+        fn prop_policy_version_and_proposal_invalidation(
+            mutation_kind in 0u8..=4,
+            new_per_tx in 1u128..=ONE_ETH,
+        ) {
+            let mut c = fresh_fence_with("owner.near", T, DEFAULT_BALANCE_NEAR, Vec::new());
+            let max_cost = ONE_ETH + DEFAULT_FEE_WEI;
+            let agent_a = prop_register_agent(&mut c, max_cost, 5 * max_cost);
+            let agent_b = prop_register_agent(&mut c, max_cost, 5 * max_cost);
+            flush_storage(&mut c);
+
+            let v_a0 = c.get_agent_policy_version(agent_a.clone());
+            let v_b0 = c.get_agent_policy_version(agent_b.clone());
+
+            ctx_at("owner.near", T);
+            let p_a = c.propose_limit_increase(
+                agent_a.clone(), U128(2 * max_cost), U128(10 * max_cost),
+            );
+            let p_b = c.propose_limit_increase(
+                agent_b.clone(), U128(2 * max_cost), U128(10 * max_cost),
+            );
+            let p_compete = if mutation_kind == 4 {
+                Some(c.propose_limit_increase(
+                    agent_a.clone(), U128(3 * max_cost), U128(15 * max_cost),
+                ))
+            } else {
+                None
+            };
+            flush_storage(&mut c);
+
+            prop_assert_eq!(p_a.agent_policy_version, Some(v_a0));
+            prop_assert_eq!(p_b.agent_policy_version, Some(v_b0));
+
+            // Apply restrictive mutation or competing proposal execution on agent_a only.
+            match mutation_kind {
+                0 => {
+                    ctx_at("owner.near", T + 1);
+                    c.set_policy(agent_a.clone(), U128(new_per_tx), U128(5 * max_cost));
+                }
+                1 => {
+                    ctx_at("owner.near", T + 1);
+                    c.set_paused(agent_a.clone(), true);
+                }
+                2 => {
+                    ctx_at("owner.near", T + 1);
+                    c.remove_destination(agent_a.clone(), EVM_DEST.to_string());
+                }
+                3 => {
+                    ctx_at("owner.near", T + 1);
+                    c.revoke_agent(agent_a.clone());
+                }
+                _ => {
+                    let comp = p_compete.unwrap();
+                    ctx_at("owner.near", comp.execute_after);
+                    c.execute_proposal(comp.id);
+                }
+            }
+            flush_storage(&mut c);
+
+            let policy_a_after_mut = c.get_policy(agent_a.clone()).unwrap();
+            let v_a1 = c.get_agent_policy_version(agent_a.clone());
+            prop_assert_eq!(v_a1, v_a0 + 1);
+            // Unrelated agent_b version & policy untouched.
+            prop_assert_eq!(c.get_agent_policy_version(agent_b.clone()), v_b0);
+            prop_assert_eq!(c.get_policy(agent_b.clone()).unwrap().per_tx_limit, U128(max_cost));
+
+            // Stale proposal p_a MUST fail closed and preserve newer policy.
+            ctx_at("owner.near", p_a.execute_after);
+            let stale_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.execute_proposal(p_a.id)
+            }));
+            flush_storage(&mut c);
+            prop_assert!(stale_res.is_err());
+            prop_assert_eq!(c.get_policy(agent_a.clone()).unwrap(), policy_a_after_mut);
+            prop_assert_eq!(c.get_agent_policy_version(agent_a.clone()), v_a1);
+
+            // Unrelated proposal p_b remains valid and executes cleanly.
+            ctx_at("owner.near", p_b.execute_after);
+            c.execute_proposal(p_b.id);
+            flush_storage(&mut c);
+            prop_assert_eq!(c.get_policy(agent_b.clone()).unwrap().per_tx_limit, U128(2 * max_cost));
+            prop_assert_eq!(c.get_agent_policy_version(agent_b.clone()), v_b0 + 1);
+        }
+    }
+
+    // --- P16: Two-step ownership transfer (INV-12) ---
+    proptest! {
+        #[test]
+        fn prop_two_step_ownership_transfer(
+            proposer_is_owner in any::<bool>(),
+            acceptor_kind in 0u8..=2,
+            has_proposal in any::<bool>(),
+            same_owner in any::<bool>(),
+        ) {
+            let mut c = fresh_fence_with("owner.near", T, DEFAULT_BALANCE_NEAR, Vec::new());
+            let max_cost = ONE_ETH + DEFAULT_FEE_WEI;
+            let agent = prop_register_agent(&mut c, max_cost, 5 * max_cost);
+            flush_storage(&mut c);
+
+            let spend_cost = 100u128 + DEFAULT_FEE_WEI;
+            accept_and_drop_promise(prop_spend_with_nonce(
+                &mut c, &agent, EVM_DEST, 100, 0, "p16-req-0",
+            ));
+            flush_storage(&mut c);
+
+            let queued_prop = if has_proposal {
+                ctx_at("owner.near", T);
+                let p = c.propose_limit_increase(
+                    agent.clone(), U128(2 * max_cost), U128(10 * max_cost),
+                );
+                flush_storage(&mut c);
+                Some(p)
+            } else {
+                None
+            };
+
+            let proposer = if proposer_is_owner { "owner.near" } else { "attacker.near" };
+            let target = if same_owner { "owner.near" } else { "new-owner.near" };
+            ctx_at(proposer, T);
+            let prop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.propose_owner(account(target))
+            }));
+            flush_storage(&mut c);
+
+            if !proposer_is_owner || same_owner {
+                prop_assert!(prop_res.is_err());
+                prop_assert_eq!(c.get_owner(), account("owner.near"));
+                prop_assert!(c.get_governance_status().pending_owner.is_none());
+                prop_assert_eq!(c.get_governance_status().ownership_epoch, 0);
+                prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+                prop_assert_eq!(c.get_pending_sign_count(), 1);
+                return Ok(());
+            }
+
+            prop_assert!(prop_res.is_ok());
+            prop_assert_eq!(c.get_owner(), account("owner.near"));
+            prop_assert_eq!(c.get_governance_status().pending_owner, Some(account("new-owner.near")));
+            prop_assert_eq!(c.get_governance_status().ownership_epoch, 0);
+
+            let acceptor = match acceptor_kind {
+                0 => "new-owner.near",
+                1 => "owner.near",
+                _ => "attacker.near",
+            };
+            ctx_at(acceptor, T + 1);
+            let acc_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.accept_ownership()
+            }));
+            flush_storage(&mut c);
+
+            if acceptor_kind != 0 {
+                prop_assert!(acc_res.is_err());
+                prop_assert_eq!(c.get_owner(), account("owner.near"));
+                prop_assert_eq!(c.get_governance_status().pending_owner, Some(account("new-owner.near")));
+                prop_assert_eq!(c.get_governance_status().ownership_epoch, 0);
+            } else {
+                prop_assert!(acc_res.is_ok());
+                prop_assert_eq!(c.get_owner(), account("new-owner.near"));
+                prop_assert!(c.get_governance_status().pending_owner.is_none());
+                prop_assert_eq!(c.get_governance_status().ownership_epoch, 1);
+
+                // Old owner loses privileged authority immediately.
+                ctx_at("owner.near", T + 2);
+                let old_pause = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.set_global_paused(true)
+                }));
+                let old_guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.set_guardian(Some(account("evil.near")))
+                }));
+                let old_prop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.propose_owner(account("evil.near"))
+                }));
+                flush_storage(&mut c);
+                prop_assert!(old_pause.is_err());
+                prop_assert!(old_guard.is_err());
+                prop_assert!(old_prop.is_err());
+
+                // Previous-epoch proposal is invalidated after ownership transfer.
+                if let Some(p) = queued_prop {
+                    prop_assert_eq!(c.get_governance_status().retained_proposal_count, 1);
+                    ctx_at("new-owner.near", p.execute_after);
+                    let exec_old = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        c.execute_proposal(p.id)
+                    }));
+                    flush_storage(&mut c);
+                    prop_assert!(exec_old.is_err());
+                    prop_assert_eq!(c.get_policy(agent.clone()).unwrap().per_tx_limit, U128(max_cost));
+                }
+            }
+            // Financial state preserved across all transfer paths.
+            prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+            prop_assert_eq!(c.get_pending_sign_count(), 1);
+            prop_assert!(c.is_nonce_claimed(agent.clone(), 0));
+        }
+    }
+
+    // --- P17: Timelock boundaries (INV-13) ---
+    proptest! {
+        #[test]
+        fn prop_timelock_boundaries(
+            initial_delay in prop_oneof![
+                Just(MIN_TIMELOCK_DELAY_NANOS),
+                Just(DEFAULT_TIMELOCK_DELAY_NANOS),
+                Just(MAX_TIMELOCK_DELAY_NANOS),
+                MIN_TIMELOCK_DELAY_NANOS..=MAX_TIMELOCK_DELAY_NANOS,
+            ],
+            new_delay_kind in 0u8..=4,
+            exec_offset in prop_oneof![Just(-1i64), Just(0i64), Just(1i64), Just(1000i64)],
+            cancel_first in any::<bool>(),
+        ) {
+            install_fresh_mock("owner.near", T, DEFAULT_BALANCE_NEAR, Vec::new());
+            let mut c = Contract::new(
+                account("owner.near"),
+                account("v1.signer-prod.testnet"),
+                Some(initial_delay),
+            );
+            flush_storage(&mut c);
+            prop_assert_eq!(c.get_governance_status().timelock_delay_nanos, initial_delay);
+
+            // Queue existing agent registration proposal FIRST to verify immutable timestamp.
+            let new_agent = account("p17-agent.near");
+            ctx_at("owner.near", T);
+            let p_reg = c.propose_register_agent(new_agent.clone(), U128(100), U128(500));
+            flush_storage(&mut c);
+            let expected_exec = T.checked_add(initial_delay).unwrap();
+            prop_assert_eq!(p_reg.execute_after, expected_exec);
+
+            // Invalid delay proposals must fail without mutating configuration.
+            let candidate_delay = match new_delay_kind {
+                0 => MIN_TIMELOCK_DELAY_NANOS - 1,
+                1 => MAX_TIMELOCK_DELAY_NANOS + 1,
+                2 => 0,
+                3 => MIN_TIMELOCK_DELAY_NANOS,
+                _ => MAX_TIMELOCK_DELAY_NANOS,
+            };
+            ctx_at("owner.near", T);
+            let p_delay = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.propose_timelock_delay(candidate_delay)
+            }));
+            flush_storage(&mut c);
+            let valid_new_delay = (MIN_TIMELOCK_DELAY_NANOS..=MAX_TIMELOCK_DELAY_NANOS)
+                .contains(&candidate_delay)
+                && candidate_delay != initial_delay;
+            let delay_prop_id = if valid_new_delay {
+                let d_prop = p_delay.unwrap();
+                prop_assert_eq!(d_prop.execute_after, expected_exec);
+                Some(d_prop.id)
+            } else {
+                prop_assert!(p_delay.is_err());
+                prop_assert_eq!(c.get_governance_status().timelock_delay_nanos, initial_delay);
+                prop_assert_eq!(c.get_governance_status().global_config_version, 0);
+                None
+            };
+
+            if cancel_first {
+                ctx_at("owner.near", T + 1);
+                c.cancel_proposal(p_reg.id);
+                flush_storage(&mut c);
+                ctx_at("owner.near", expected_exec);
+                let after_cancel = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.execute_proposal(p_reg.id)
+                }));
+                flush_storage(&mut c);
+                prop_assert!(after_cancel.is_err());
+                prop_assert!(c.get_policy(new_agent.clone()).is_none());
+            } else {
+                let attempt_t = if exec_offset < 0 {
+                    expected_exec - 1
+                } else {
+                    expected_exec.saturating_add(exec_offset as u64)
+                };
+                ctx_at("owner.near", attempt_t);
+                let exec_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.execute_proposal(p_reg.id)
+                }));
+                flush_storage(&mut c);
+                if exec_offset < 0 {
+                    prop_assert!(exec_res.is_err());
+                    prop_assert!(c.get_policy(new_agent.clone()).is_none());
+                } else {
+                    prop_assert!(exec_res.is_ok());
+                    prop_assert!(c.get_policy(new_agent.clone()).is_some());
+                    // Double execution must fail closed.
+                    let double = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        c.execute_proposal(p_reg.id)
+                    }));
+                    flush_storage(&mut c);
+                    prop_assert!(double.is_err());
+                }
+            }
+            // Existing delay remains immutable until a delay proposal itself executes.
+            prop_assert_eq!(c.get_governance_status().timelock_delay_nanos, initial_delay);
+
+            // If a valid delay change exists and p_reg was not executed yet, executing
+            // p_delay must update the global delay while keeping p_reg's stored
+            // execute_after timestamp completely unchanged.
+            if let Some(dp_id) = delay_prop_id {
+                ctx_at("owner.near", expected_exec);
+                c.execute_proposal(dp_id);
+                flush_storage(&mut c);
+                prop_assert_eq!(c.get_governance_status().timelock_delay_nanos, candidate_delay);
+                if !cancel_first && exec_offset < 0 {
+                    let existing_reg = c
+                        .get_proposal(p_reg.id)
+                        .expect("p_reg must remain retained");
+                    prop_assert_eq!(existing_reg.execute_after, expected_exec);
+                }
+            }
+
+            // Overflow check: near-u64::MAX block timestamp must saturate at u64::MAX, never wrap.
+            let near_max = u64::MAX - 10;
+            install_fresh_mock("owner.near", near_max, DEFAULT_BALANCE_NEAR, Vec::new());
+            let mut c_ovf = Contract::new(
+                account("owner.near"),
+                account("v1.signer-prod.testnet"),
+                Some(initial_delay),
+            );
+            ctx_at("owner.near", near_max);
+            let p_ovf = c_ovf.propose_register_agent(account("ovf.near"), U128(10), U128(50));
+            flush_storage(&mut c_ovf);
+            prop_assert_eq!(p_ovf.execute_after, u64::MAX);
+            prop_assert!(p_ovf.execute_after >= near_max);
+        }
+    }
+
+    // --- P18: Global configuration version (INV-14) ---
+    proptest! {
+        #[test]
+        fn prop_global_config_version(
+            ops in prop::collection::vec(0u8..=4, 1..=6),
+        ) {
+            let mut c = fresh_fence_with("owner.near", T, DEFAULT_BALANCE_NEAR, Vec::new());
+            ctx_at("owner.near", T);
+            c.set_guardian(Some(account("guardian.near")));
+            let max_cost = ONE_ETH + DEFAULT_FEE_WEI;
+            let agent = prop_register_agent(&mut c, max_cost, 5 * max_cost);
+            flush_storage(&mut c);
+
+            let spend_cost = 100u128 + DEFAULT_FEE_WEI;
+            accept_and_drop_promise(prop_spend_with_nonce(
+                &mut c, &agent, EVM_DEST, 100, 0, "p18-req-0",
+            ));
+            flush_storage(&mut c);
+            ctx_at("owner.near", T);
+            let prop = c.propose_limit_increase(
+                agent.clone(), U128(2 * max_cost), U128(10 * max_cost),
+            );
+            flush_storage(&mut c);
+
+            // Independent reference model.
+            let mut model_paused = false;
+            let mut model_gcv = 0u64;
+            let mut model_guardian = Some(account("guardian.near"));
+
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    0 => {
+                        ctx_at("owner.near", T + idx as u64);
+                        c.emergency_pause_global();
+                        if !model_paused {
+                            model_paused = true;
+                            model_gcv = model_gcv.checked_add(1).unwrap();
+                        }
+                    }
+                    1 => {
+                        ctx_at("owner.near", T + idx as u64);
+                        c.set_global_paused(false);
+                        if model_paused {
+                            model_paused = false;
+                            model_gcv = model_gcv.checked_add(1).unwrap();
+                        }
+                    }
+                    2 => {
+                        ctx_at("owner.near", T + idx as u64);
+                        c.set_global_paused(true);
+                        if !model_paused {
+                            model_paused = true;
+                            model_gcv = model_gcv.checked_add(1).unwrap();
+                        }
+                    }
+                    3 => {
+                        // Unauthorized caller (guardian cannot resume globally).
+                        ctx_at("guardian.near", T + idx as u64);
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            c.set_global_paused(false)
+                        }));
+                        prop_assert!(res.is_err());
+                    }
+                    _ => {
+                        // Updating guardian does not bump global_config_version.
+                        let next_g = if idx % 2 == 0 {
+                            Some(account("guardian-2.near"))
+                        } else {
+                            Some(account("guardian.near"))
+                        };
+                        ctx_at("owner.near", T + idx as u64);
+                        c.set_guardian(next_g.clone());
+                        model_guardian = next_g;
+                    }
+                }
+                flush_storage(&mut c);
+                let st = c.get_governance_status();
+                prop_assert_eq!(st.global_paused, model_paused);
+                prop_assert_eq!(st.global_config_version, model_gcv);
+                prop_assert_eq!(st.guardian, model_guardian.clone());
+                // Unrelated financial accounting preserved across every global config op.
+                prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+                prop_assert_eq!(c.get_pending_sign_count(), 1);
+            }
+
+            ctx_at("owner.near", prop.execute_after);
+            let exec_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.execute_proposal(prop.id)
+            }));
+            flush_storage(&mut c);
+            if model_gcv == 0 {
+                prop_assert!(exec_res.is_ok());
+                prop_assert_eq!(c.get_policy(agent.clone()).unwrap().per_tx_limit, U128(2 * max_cost));
+            } else {
+                prop_assert!(exec_res.is_err());
+                prop_assert_eq!(c.get_policy(agent.clone()).unwrap().per_tx_limit, U128(max_cost));
+            }
+            prop_assert_eq!(c.get_spent_today(agent.clone()), U128(spend_cost));
+            prop_assert_eq!(c.get_pending_sign_count(), 1);
+        }
+    }
+
     // --- Temporary shrinking demonstration (Task 7) ---
     // Deliberately failing assertion to demonstrate proptest counterexample
     // shrinking. REMOVED before final acceptance.
