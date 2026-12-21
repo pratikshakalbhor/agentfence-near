@@ -2,9 +2,11 @@
 
 **The agent can ask. The contract decides.**
 
-A policy-enforced treasury for AI agents on NEAR using **NEAR Chain Signatures** (MPC) for cross-chain Ethereum **Sepolia** transfers. Deployment configures the agent with a restricted NEAR function-call key scoped to `request_spend` (live negative authorization probes on testnet have not been executed). A smart contract enforces spending rules, replay protection, strict sequential nonces, conservative MPC accounting, and timelocked V2 governance before asking `v1.signer-prod.testnet` to sign an EIP-1559 transaction built inside the contract.
+A policy-enforced treasury for AI agents on NEAR using **NEAR Chain Signatures** (MPC) for cross-chain Ethereum **Sepolia** transfers. Deployment configures the agent with a restricted NEAR function-call key scoped to `request_spend` (negative authorization probes executed live on testnet in D4.2 — see [`docs/testnet-verification-v2.md`](docs/testnet-verification-v2.md)). A smart contract enforces spending rules, replay protection, strict sequential nonces, conservative MPC accounting, and timelocked V2 governance before asking `v1.signer-prod.testnet` to sign an EIP-1559 transaction built inside the contract.
 
 > **Status notice:** AgentFence is a **testnet prototype / security-engineering project**, not audited production software. **Signing does not prove Ethereum settlement.**
+>
+> **Security evidence:** [Internal security assessment (V2)](docs/security-assessment-v2.md) · [Live testnet verification evidence (D4.2)](docs/testnet-verification-v2.md) — 267-test inventory; live NEAR testnet MPC signing and independent local signature recovery verified for the current WASM; **no production-readiness certification**.
 
 - Historical V1 Sepolia transaction produced end to end (prior V1 contract, not the V2 artifact):
   [`0x388bc609…08126`](https://sepolia.etherscan.io/tx/0x388bc60903b143229dfdd9b3000c10b0a051d3a61668e340aaa7d45799608126)
@@ -94,7 +96,7 @@ flowchart LR
 | `set_nonce_floor` | Yes | No | No | No | Monotonic floor only; does not invalidate prior signatures |
 | `prune_invalidated(limit)` | Yes | Yes | **Yes** | No | Maintenance-only; deletes only provably stale proposals (`limit` ≤ 32) |
 | `request_spend` | — | — | — | **Yes** | Restricted FCK method only |
-| `report_broadcast` | Yes | No | No | Agent account* | Records unverified observation only (*source allows agent account; configured `request_spend`-only FCK is expected to block it, live negative testnet probe not executed) |
+| `report_broadcast` | Yes | No | No | Agent account* | Records unverified observation only (*source allows agent account; configured `request_spend`-only FCK blocks it by access-key rules — method/receiver/deposit negative probes executed live in D4.2, see [`docs/testnet-verification-v2.md`](docs/testnet-verification-v2.md)) |
 
 ### Storage bounds & invalidation rules
 
@@ -123,6 +125,7 @@ Accepted V2 artifact (`feat/agentfence-v2-governance` @ `c1e62185bbe47a4358c33e0
 - Path: `contract/target/wasm32-unknown-unknown/release/agentfence.wasm`
 - Size: **647,565 bytes**
 - SHA-256: **`53D0D716FBE3480C314B957AE7009F2BAFB62174D79F713CB6C45200AC14CA5C`**
+- **Provenance note:** `53D0D716…` → `F53DF777…` difference has an **unresolved original cause** (baseline reproduction excluded C1 test-only changes under identical tested build conditions; not conclusively version-explained). `F53DF777…` → current `BAC591F5…` (649,382 bytes) is the expected production change from structural MPC signature validation. See SAF-10 in [`docs/security-assessment-v2.md`](docs/security-assessment-v2.md).
 - Removed legacy exports: `add_destination` (`false`), `set_timelock_delay` (`false`)
 
 Exports (45): `new`, `request_spend`, `on_sign`, `mark_signing_ambiguous`, `report_broadcast`, `set_policy`, `remove_destination`, `set_paused`, `revoke_agent`, `set_guardian`, `emergency_pause_global`, `set_global_paused`, `set_nonce_floor`, `propose_register_agent`, `propose_add_destination`, `propose_limit_increase`, `propose_reactivate_agent`, `propose_timelock_delay`, `execute_proposal`, `cancel_proposal`, `prune_invalidated`, `propose_owner`, `cancel_ownership_transfer`, `accept_ownership`, `get_owner`, `get_mpc_account`, `get_policy`, `get_spent_today`, `get_audit_log`, `get_audit_log_len`, `is_destination_allowed`, `preview_payload`, `get_request`, `get_request_by_client_id`, `get_next_nonce`, `get_nonce_floor`, `is_nonce_claimed`, `get_pending_sign_count`, `get_governance_status`, `is_agent_revoked`, `get_agent_policy_version`, `get_rate_window`, `get_proposal`, `get_pending_proposals`, `contract_source_metadata`.
@@ -216,7 +219,7 @@ No private keys, signature scalars, or raw signed Ethereum transaction payloads 
   - `agentfence pay` requires `--intent-id <INTENT_ID>` and `--request-id <ID>` (optional `--grant-file <path>`; CLI acts as trusted operator interface). Added `agentfence intent-status <intentId>`, `agentfence reconcile <intentId>` (read-only; never submits), and `agentfence recover-intent <intentId> --confirm-stopped`.
   - MCP `pay` requires structured grants via `INTENT_REGISTRY_FILE` (reloaded on every `pay` call; rejects `TRUSTED_INTENT_IDS`) while preserving **exact 6-tool equality**.
   - `agent/src/agent.ts` requires `INTENT_REGISTRY_FILE` (reloaded on every `pay()` call) and `INTENT_ID` (never `toolUse.id`). `demo-injection.ts` uses reproducible `demo-v2-scenario-*` keys.
-- **Trust boundary & FCK status:** Client-side persistence and grants cannot stop an adversary who directly controls the restricted FCK and calls NEAR RPC bypassing SDK/MCP. Contract source restricts admin/policy methods to owner/guardian, and deployment docs attach a `request_spend`-only FCK; however, **live negative authorization probes on testnet (e.g., attempting `report_broadcast` or admin calls with the FCK) have not been executed** and remain unverified. Not production-ready; no guaranteed Ethereum settlement, no exactly-once payment claim, no formal verification, and no global deduplication. See [`docs/architecture.md`](docs/architecture.md).
+- **Trust boundary & FCK status:** Client-side persistence and grants cannot stop an adversary who directly controls the restricted FCK and calls NEAR RPC bypassing SDK/MCP. Contract source restricts admin/policy methods to owner/guardian, and deployment docs attach a `request_spend`-only FCK; **live negative authorization probes were executed on testnet in D4.2** (`set_policy` → MethodNameMismatch, direct MPC `sign` → ReceiverMismatch, deposited `request_spend` → DepositWithFunctionCall; see [`docs/testnet-verification-v2.md`](docs/testnet-verification-v2.md)). Not production-ready; no guaranteed Ethereum settlement, no exactly-once payment claim, no formal verification, and no global deduplication. See [`docs/architecture.md`](docs/architecture.md) and [`docs/security-assessment-v2.md`](docs/security-assessment-v2.md).
 
 ---
 
