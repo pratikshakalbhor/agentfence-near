@@ -9,6 +9,7 @@ import {
   AgentFenceError,
   SqlitePaymentIntentStore,
   buildUnsignedEvmTx,
+  assertEvmNonceConsistency,
   formatBroadcastObservation,
   normalizeDestination,
   validateClientRequestId,
@@ -110,6 +111,7 @@ const evmDeps: Record<string, unknown> = {
   }),
   nearCallView: async (method: string) => {
     if (method === 'preview_payload') return LOCAL_TX.payloadHash;
+    if (method === 'get_next_nonce') return 0;
     return null;
   },
   broadcastSepolia: async () => ({
@@ -243,7 +245,7 @@ describe('AgentFence.pay', () => {
     const fakeHash = 'aa'.repeat(32);
     const { client } = makeClient({
       ...evmDeps,
-      nearCallView: async () => fakeHash,
+      nearCallView: async (method: string) => (method === 'get_next_nonce' ? 0 : fakeHash),
       nearRequestSpend: async () => allowedResult({ payload_hash: fakeHash }),
     });
     await expect(
@@ -566,6 +568,7 @@ describe('AgentFence.pay', () => {
               status,
             };
           }
+          if (method === 'get_next_nonce') return 0;
           return null;
         },
         nearRequestSpend,
@@ -599,6 +602,7 @@ describe('AgentFence.pay', () => {
             ? null
             : { id: 9, client_request_id: 'stable-id-99', status: 'SigningAmbiguous' };
         }
+        if (method === 'get_next_nonce') return 0;
         return null;
       },
       nearRequestSpend,
@@ -625,6 +629,7 @@ describe('AgentFence.pay', () => {
       recoverSigner: async () => DERIVED,
       nearCallView: async (method: string) => {
         if (method === 'preview_payload') return LOCAL_TX.payloadHash;
+        if (method === 'get_next_nonce') return 0;
         return null; // No request record created
       },
       nearRequestSpend: async (args: Record<string, unknown>) => {
@@ -1099,7 +1104,7 @@ describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
       }));
       const { client } = makeClient({
         ...evmDeps,
-        nearCallView: async () => fakeHash,
+        nearCallView: async (method: string) => (method === 'get_next_nonce' ? 0 : fakeHash),
         nearRequestSpend: async () => allowedResult({ payload_hash: fakeHash }),
         recoverSigner: async () => DERIVED,
         broadcastSepolia,
@@ -1158,6 +1163,230 @@ describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
       expect(broadcastSepolia).toHaveBeenCalledTimes(1);
       expect(result.txHash).toBeDefined();
     });
+  });
+});
+
+describe('D3.3 EVM nonce consistency', () => {
+  function nonceClient(opts: {
+    contractNonce: unknown;
+    ethNonce: number;
+    previewHash?: string;
+    spendImpl?: () => Promise<SpendContractResult>;
+    contractNonceThrows?: boolean;
+    ethNonceThrows?: boolean;
+  }) {
+    const nearRequestSpend = vi.fn(async () => allowedResult());
+    const { client } = makeClient({
+      ...evmDeps,
+      getNonceAndFees: async () => {
+        if (opts.ethNonceThrows) throw new Error('eth pending nonce RPC down');
+        return {
+          nonce: opts.ethNonce,
+          max_fee_per_gas: 1_000_000_000n,
+          max_priority_fee_per_gas: 100_000_000n,
+        };
+      },
+      nearCallView: async (method: string) => {
+        if (method === 'preview_payload') return opts.previewHash ?? LOCAL_TX.payloadHash;
+        if (method === 'get_next_nonce') {
+          if (opts.contractNonceThrows) throw new Error('contract nonce RPC down');
+          return opts.contractNonce;
+        }
+        return null;
+      },
+      nearRequestSpend: opts.spendImpl ?? nearRequestSpend,
+      recoverSigner: async () => DERIVED,
+    });
+    return { client, nearRequestSpend };
+  }
+
+  const payArgs = { to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0', intentId: 'test-intent-0' };
+
+  it('matching contract and Ethereum nonce permits normal execution', async () => {
+    const { client, nearRequestSpend } = nonceClient({ contractNonce: 0, ethNonce: 0 });
+    const result = await client.pay(payArgs);
+    expect(result.decision).toBe('Allowed');
+    expect(nearRequestSpend).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects Ethereum pending nonce behind contract nonce with zero signing/submission and safe lock release', async () => {
+    const { client, nearRequestSpend } = nonceClient({ contractNonce: 1, ethNonce: 0 });
+    await expect(client.pay(payArgs)).rejects.toMatchObject({
+      code: 'NONCE_MISMATCH',
+      message: expect.stringContaining('behind contract expected nonce'),
+    });
+    expect(nearRequestSpend).not.toHaveBeenCalled();
+    const store = client.getIntentStore() as SqlitePaymentIntentStore;
+    const rec = store.getByScope('testnet', 'agentfence-contract-evm-0b497ae1.testnet', 'agentfence-agent-9a9635f2.testnet', 'test-intent-0')!;
+    expect(rec.state).toBe('Prepared');
+    expect(rec.ownerToken).toBeNull();
+    expect(store.getExecutionLocks(rec.scopeKey)).toHaveLength(0);
+    expect(store.getAttempts(rec.scopeKey)).toHaveLength(0);
+  });
+
+  it('rejects Ethereum pending nonce ahead of contract nonce with zero signing/submission', async () => {
+    const previewHash = buildUnsignedEvmTx({ ...DEFAULT_SPEND_ARGS, nonce: 1 }).payloadHash;
+    const { client, nearRequestSpend } = nonceClient({
+      contractNonce: 0,
+      ethNonce: 1,
+      previewHash,
+    });
+    await expect(client.pay(payArgs)).rejects.toMatchObject({
+      code: 'NONCE_MISMATCH',
+      message: expect.stringContaining('ahead of contract expected nonce'),
+    });
+    expect(nearRequestSpend).not.toHaveBeenCalled();
+  });
+
+  it.each([null, 'abc', -1, 1.5, 2 ** 53, '18446744073709551616'])(
+    'rejects malformed contract nonce observation %s',
+    async (bad) => {
+      const { client, nearRequestSpend } = nonceClient({ contractNonce: bad, ethNonce: 0 });
+      await expect(client.pay(payArgs)).rejects.toMatchObject({ code: 'NONCE_MISMATCH' });
+      expect(nearRequestSpend).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([-1, 1.5])('rejects malformed Ethereum nonce observation %s', async (bad) => {
+    const { client, nearRequestSpend } = nonceClient({ contractNonce: 0, ethNonce: bad as never });
+    await expect(client.pay(payArgs)).rejects.toMatchObject({ code: 'NONCE_MISMATCH' });
+    expect(nearRequestSpend).not.toHaveBeenCalled();
+  });
+
+  it('lossless integer handling: exact u64 boundary passes, unsafe/malformed rejected', () => {
+    expect(assertEvmNonceConsistency('18446744073709551615', '18446744073709551615')).toBe(
+      18446744073709551615n,
+    );
+    expect(assertEvmNonceConsistency(9007199254740991, 9007199254740991n)).toBe(9007199254740991n);
+    expect(assertEvmNonceConsistency('9007199254740993', '9007199254740993')).toBe(9007199254740993n);
+    expect(() => assertEvmNonceConsistency(9007199254740993, 0)).toThrow(
+      expect.objectContaining({ code: 'NONCE_MISMATCH' }),
+    );
+    expect(() => assertEvmNonceConsistency('18446744073709551616', 0)).toThrow(/out of u64 range/);
+    expect(() => assertEvmNonceConsistency(0, 'x')).toThrow(/malformed Ethereum pending/);
+    expect(() => assertEvmNonceConsistency(undefined, 0)).toThrow(/malformed contract expected/);
+  });
+
+  it('previously signed-but-not-broadcast intent remains protected (no new signing/submission)', async () => {
+    const { client, nearRequestSpend } = nonceClient({ contractNonce: 0, ethNonce: 0 });
+    const store = client.getIntentStore() as SqlitePaymentIntentStore;
+    const created = store.createOrLoadPrepared({
+      network: 'testnet',
+      contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
+      agentAccount: 'agentfence-agent-9a9635f2.testnet',
+      intentId: 'test-intent-0',
+      clientRequestId: 'test-req-0',
+      destination: `evm:${OTHER}`,
+      amountWei: '50',
+      chainId: 11155111,
+    }).record;
+    const evmScope = `evm_sender:11155111|${DERIVED.toLowerCase()}`;
+    const acq = store.acquireExecutionLock({
+      scopeKey: created.scopeKey,
+      expectedVersion: created.version,
+      lockScopes: [evmScope],
+      evmSenderScope: evmScope,
+    });
+    store.markSignedLocal({
+      scopeKey: created.scopeKey,
+      expectedVersion: acq.record.version,
+      ownerToken: acq.ownerToken,
+      evmNonce: 0,
+      maxFeePerGas: '1000000000',
+      maxPriorityFeePerGas: '100000000',
+      gasLimit: 21000,
+      paramsHash: created.intentParamsHash,
+      nearPublicKey: 'pk',
+      nearAccessKeyNonce: '1',
+      nearTxHash: 'tx-signed-not-broadcast',
+      nearKeyScope: 'nk',
+    });
+    await expect(client.pay(payArgs)).rejects.toMatchObject({ code: 'NETWORK' });
+    expect(nearRequestSpend).not.toHaveBeenCalled();
+    expect(store.getExecutionLocks(created.scopeKey)).toHaveLength(1);
+  });
+
+  it('nonce mismatch leaves unrelated intent locks unaffected', async () => {
+    const { client } = nonceClient({ contractNonce: 3, ethNonce: 0 });
+    const store = client.getIntentStore() as SqlitePaymentIntentStore;
+    const other = store.createOrLoadPrepared({
+      network: 'testnet',
+      contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
+      agentAccount: 'agentfence-agent-9a9635f2.testnet',
+      intentId: 'other-intent',
+      clientRequestId: 'other-req',
+      destination: `evm:${OTHER}`,
+      amountWei: '50',
+      chainId: 11155111,
+    }).record;
+    store.acquireExecutionLock({
+      scopeKey: other.scopeKey,
+      expectedVersion: other.version,
+      lockScopes: ['evm_sender:11155111|0x9999999999999999999999999999999999999999'],
+    });
+    await expect(client.pay(payArgs)).rejects.toMatchObject({ code: 'NONCE_MISMATCH' });
+    expect(store.getExecutionLocks(other.scopeKey)).toHaveLength(1);
+  });
+
+  it('contract-side rejection after matching observations is handled once, without retry or lock release', async () => {
+    const spend = vi.fn(async (): Promise<SpendContractResult> => {
+      throw new Error('contract rejected nonce');
+    });
+    const { client } = nonceClient({ contractNonce: 0, ethNonce: 0, spendImpl: spend });
+    await expect(client.pay(payArgs)).rejects.toMatchObject({
+      code: 'NETWORK',
+      message: expect.stringContaining('retry_safety='),
+    });
+    expect(spend).toHaveBeenCalledTimes(1);
+    const store = client.getIntentStore() as SqlitePaymentIntentStore;
+    const rec = store.getByScope('testnet', 'agentfence-contract-evm-0b497ae1.testnet', 'agentfence-agent-9a9635f2.testnet', 'test-intent-0')!;
+    expect(store.getExecutionLocks(rec.scopeKey).length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    { name: 'contract nonce RPC failure', opts: { contractNonce: 0, ethNonce: 0, contractNonceThrows: true } },
+    { name: 'Ethereum pending nonce RPC failure', opts: { contractNonce: 0, ethNonce: 0, ethNonceThrows: true } },
+  ])('D3.3.1: $name rejects safely with zero signing/allocation/submission/attempts and only target locks released', async ({ opts }) => {
+    const { client, nearRequestSpend } = nonceClient(opts);
+    const store = client.getIntentStore() as SqlitePaymentIntentStore;
+    const allocSpy = vi.spyOn(store, 'allocateNearKeyNonce');
+    // Unrelated intent holding a distinct lock.
+    const other = store.createOrLoadPrepared({
+      network: 'testnet',
+      contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
+      agentAccount: 'agentfence-agent-9a9635f2.testnet',
+      intentId: 'other-intent-rpc',
+      clientRequestId: 'other-req-rpc',
+      destination: `evm:${OTHER}`,
+      amountWei: '50',
+      chainId: 11155111,
+    }).record;
+    store.acquireExecutionLock({
+      scopeKey: other.scopeKey,
+      expectedVersion: other.version,
+      lockScopes: ['evm_sender:11155111|0x8888888888888888888888888888888888888888'],
+    });
+
+    if (opts.contractNonceThrows) {
+      await expect(client.pay(payArgs)).rejects.toMatchObject({
+        code: 'NETWORK',
+        message: expect.stringContaining('RPC failure'),
+      });
+    } else {
+      await expect(client.pay(payArgs)).rejects.toThrow('eth pending nonce RPC down');
+    }
+
+    expect(nearRequestSpend).not.toHaveBeenCalled();
+    expect(allocSpy).not.toHaveBeenCalled();
+    const rec = store.getByScope('testnet', 'agentfence-contract-evm-0b497ae1.testnet', 'agentfence-agent-9a9635f2.testnet', 'test-intent-0')!;
+    expect(rec.state).toBe('Prepared');
+    expect(rec.ownerToken).toBeNull();
+    expect(rec.destination.toLowerCase()).toBe(`evm:${OTHER}`.toLowerCase());
+    expect(rec.amountWei).toBe('50');
+    expect(rec.clientRequestId).toBe('test-req-0');
+    expect(store.getAttempts(rec.scopeKey)).toHaveLength(0);
+    expect(store.getExecutionLocks(rec.scopeKey)).toHaveLength(0);
+    expect(store.getExecutionLocks(other.scopeKey)).toHaveLength(1);
   });
 });
 
@@ -1399,6 +1628,7 @@ describe('D3.1 mandatory durable execution for pay()', () => {
         nearCallView: async (method: string) => {
           if (method === 'preview_payload') return LOCAL_TX.payloadHash;
           if (method === 'get_request_by_client_id') return mismatchedRecord;
+          if (method === 'get_next_nonce') return 0;
           return null;
         },
       },
@@ -1452,7 +1682,11 @@ describe('D3.1 mandatory durable execution for pay()', () => {
     const { client } = makeClient({
       ...mocks,
       nearCallView: async (method: string) =>
-        method === 'preview_payload' ? LOCAL_TX.payloadHash : null,
+        method === 'preview_payload'
+          ? LOCAL_TX.payloadHash
+          : method === 'get_next_nonce'
+            ? 0
+            : null,
       recoverSigner: async () => DERIVED,
     });
 

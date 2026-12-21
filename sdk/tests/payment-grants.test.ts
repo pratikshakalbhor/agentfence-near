@@ -103,7 +103,8 @@ describe('F01 structured payment grants', () => {
           max_priority_fee_per_gas: 100_000_000n,
         };
       },
-      nearCallView: async (m: string) => (m === 'preview_payload' ? localTx.payloadHash : null),
+      nearCallView: async (m: string) =>
+        m === 'preview_payload' ? localTx.payloadHash : m === 'get_next_nonce' ? 0 : null,
       nearRequestSpend: async () => {
         signCalls += 1;
         return { decision: 'Blocked', reason: 'test', signature: null, payload_hash: null, unsigned_tx: null };
@@ -179,7 +180,7 @@ describe('F01 structured payment grants', () => {
             max_priority_fee_per_gas: 100_000_000n,
           };
         },
-        nearCallView: async () => null,
+        nearCallView: async (m: string) => (m === 'get_next_nonce' ? 0 : null),
         nearRequestSpend: async () => {
           signCalls += 1;
           return { decision: 'Blocked', reason: 'test', signature: null, payload_hash: null, unsigned_tx: null };

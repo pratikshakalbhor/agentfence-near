@@ -118,6 +118,7 @@ describe('genuine cryptographic verification (real attach/recover)', () => {
     });
     deps.nearCallView = async (method: string) => {
       if (method === 'preview_payload') return buildUnsignedEvmTx(SPEND_ARGS).payloadHash;
+      if (method === 'get_next_nonce') return 0;
       return null; // get_request_by_client_id: no prior record
     };
     deps.nearRequestSpend = async () => genuineResultFor(SPEND_ARGS);
@@ -158,6 +159,7 @@ describe('genuine cryptographic verification (real attach/recover)', () => {
     });
     deps.nearCallView = async (method: string) => {
       if (method === 'preview_payload') return buildUnsignedEvmTx(SPEND_ARGS).payloadHash;
+      if (method === 'get_next_nonce') return 0;
       return null;
     };
     deps.nearRequestSpend = async () => genuineResultFor(SPEND_ARGS);

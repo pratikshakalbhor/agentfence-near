@@ -153,6 +153,7 @@ export type AgentFenceErrorCode =
   | 'PAYLOAD_MISMATCH'
   | 'SIGNATURE_MISSING'
   | 'SIGNER_MISMATCH'
+  | 'NONCE_MISMATCH'
   | 'NETWORK';
 
 export class AgentFenceError extends Error {
@@ -834,6 +835,57 @@ export async function getNonceAndFees(
       ? bump(maxPriorityFeePerGas)
       : MIN_MAX_PRIORITY_FEE_PER_GAS;
   return { nonce, max_fee_per_gas, max_priority_fee_per_gas };
+}
+
+const U64_MAX_NONCE = 18_446_744_073_709_551_615n;
+
+function parseNonceObservation(value: unknown, label: string): bigint {
+  let out: bigint;
+  if (typeof value === 'bigint' && value >= 0n) {
+    out = value;
+  } else if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    out = BigInt(value);
+  } else if (typeof value === 'string' && /^(0|[1-9]\d*)$/.test(value.trim())) {
+    out = BigInt(value.trim());
+  } else {
+    throw new AgentFenceError(
+      'NONCE_MISMATCH',
+      `malformed ${label} nonce observation: ${JSON.stringify(value)} (no signing or submission performed)`,
+    );
+  }
+  if (out > U64_MAX_NONCE) {
+    throw new AgentFenceError(
+      'NONCE_MISMATCH',
+      `${label} nonce observation out of u64 range: ${out.toString()} (no signing or submission performed)`,
+    );
+  }
+  return out;
+}
+
+/**
+ * Conservative EVM nonce consistency: the contract's expected nonce
+ * (`get_next_nonce`, policy-authoritative, accounts for in-flight Signing
+ * requests) must exactly equal Ethereum's pending account nonce for the
+ * derived address. Matching observations do NOT prove settlement, inclusion,
+ * or globally exclusive account control; the contract remains the final
+ * authoritative admission check at `request_spend` time.
+ */
+export function assertEvmNonceConsistency(contractNonce: unknown, ethPendingNonce: unknown): bigint {
+  const expected = parseNonceObservation(contractNonce, 'contract expected');
+  const pending = parseNonceObservation(ethPendingNonce, 'Ethereum pending');
+  if (pending < expected) {
+    throw new AgentFenceError(
+      'NONCE_MISMATCH',
+      `Ethereum pending nonce ${pending.toString()} is behind contract expected nonce ${expected.toString()}; refusing to sign or submit (nonce mismatch)`,
+    );
+  }
+  if (pending > expected) {
+    throw new AgentFenceError(
+      'NONCE_MISMATCH',
+      `Ethereum pending nonce ${pending.toString()} is ahead of contract expected nonce ${expected.toString()}; refusing to sign or submit (nonce mismatch)`,
+    );
+  }
+  return expected;
 }
 
 export function feeWithinCap(max_fee_per_gas: bigint, gas_limit = 21000): boolean {
@@ -2407,6 +2459,34 @@ export class AgentFence {
           'FEE_CAP',
           `fee ${actualMaxFeeWei} exceeds MAX_FEE_WEI ${MAX_FEE_WEI}`,
         );
+      }
+      // D3.3: EVM nonce consistency, while holding dual execution locks and
+      // BEFORE local transaction construction/signing, NEAR nonce allocation,
+      // or network submission. Contract expected nonce (policy-authoritative)
+      // must exactly equal Ethereum pending nonce for the derived address.
+      // Rejection happens pre-submission, so locks are safely released via the
+      // existing mechanism. (Grant/fee-cap checks above operate only on fees.)
+      let contractNonceRaw: unknown;
+      try {
+        contractNonceRaw = await this.callView('get_next_nonce', {
+          agent_id: this.opts.agentAccount,
+        });
+      } catch (e) {
+        if (this.intentStore && intentRecord && ownerToken) {
+          this.intentStore.releaseExecutionLocks(intentRecord.scopeKey, ownerToken);
+        }
+        throw new AgentFenceError(
+          'NETWORK',
+          `failed to fetch contract expected EVM nonce (RPC failure): ${e instanceof Error ? e.message : String(e)}; no signing or submission performed`,
+        );
+      }
+      try {
+        assertEvmNonceConsistency(contractNonceRaw, fees.nonce);
+      } catch (e) {
+        if (this.intentStore && intentRecord && ownerToken) {
+          this.intentStore.releaseExecutionLocks(intentRecord.scopeKey, ownerToken);
+        }
+        throw e;
       }
       const spendArgs = buildSpendArgs(
         destination,
