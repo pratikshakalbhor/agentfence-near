@@ -14,8 +14,8 @@
     "revoked_agent": {"total": 6, "correct": 6}
   },
   "performance": {
-    "accepted": {"samples": 150, "min_ms": 0.251, "p50_ms": 0.299, "p95_ms": 0.490, "max_ms": 1.010},
-    "rejected": {"samples": 150, "min_ms": 0.095, "p50_ms": 0.145, "p95_ms": 0.175, "max_ms": 0.303},
+    "accepted": {"samples": 150, "min_ms": 0.261, "p50_ms": 0.346, "p95_ms": 0.600, "max_ms": 0.976},
+    "rejected": {"samples": 150, "min_ms": 0.122, "p50_ms": 0.172, "p95_ms": 0.351, "max_ms": 0.539},
     "kind": "native mocked execution (near-sdk MockedBlockchain), request_spend call only; NOT live blockchain latency"
   },
   "reference_model": "hypothetical no-policy model: accepts any well-formed request (valid destination format, amount>0, gas_limit==21000, priority<=max_fee, valid client_request_id); no limits, allowlist, pause/revocation, dedup, nonce-sequence, registration, or rate checks. Not AgentFence V1 and not any existing product."

@@ -75,14 +75,13 @@ advanced every 20 calls to reset daily windows). Final recorded run
 
 | Path | Samples | Min | p50 | p95 | Max |
 |---|---|---|---|---|---|
-| Accepted | 150 | 0.251 ms | 0.299 ms | 0.490 ms | 1.010 ms |
-| Rejected | 150 | 0.095 ms | 0.145 ms | 0.175 ms | 0.303 ms |
+| Accepted | 150 | 0.261 ms | 0.346 ms | 0.600 ms | 0.976 ms |
+| Rejected | 150 | 0.122 ms | 0.172 ms | 0.351 ms | 0.539 ms |
 
 Environment: 12th Gen Intel Core i5-1235U, 8 GB RAM, Windows 11 Home
 10.0.26300, rustc/cargo 1.99.1, Node not involved. Re-running the harness
 reproduces scenario outcomes exactly and timings within run-to-run jitter
-(three runs during development: accepted p50 0.299–0.302 ms, rejected p50
-0.142–0.146 ms). These numbers exclude RPC, signing, MPC, consensus, and
+(accepted p50 observed 0.299–0.346 ms across runs). These numbers exclude RPC, signing, MPC, consensus, and
 network latency; they must not be presented as live transaction latency.
 
 ## Historical testnet evidence (separate, single-sample)

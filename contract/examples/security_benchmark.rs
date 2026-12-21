@@ -88,6 +88,16 @@ struct Row {
     correct: bool,
 }
 
+struct SpendCall<'a> {
+    dest: &'a str,
+    amount: u128,
+    max_fee: u128,
+    prio: u128,
+    gas: u64,
+    nonce: u64,
+    client_id: &'a str,
+}
+
 struct Bench {
     rows: Vec<Row>,
     clock: u64,
@@ -101,24 +111,18 @@ impl Bench {
         &mut self,
         c: &mut Contract,
         agent: &near_sdk::AccountId,
-        dest: &str,
-        amount: u128,
-        max_fee: u128,
-        prio: u128,
-        gas: u64,
-        nonce: u64,
-        client_id: &str,
+        call: SpendCall<'_>,
     ) -> (bool, Option<String>) {
         let ts = self.tick();
         ctx_at(agent.as_str(), ts);
         let r = c.request_spend(
-            dest.to_string(),
-            U128(amount),
-            nonce,
-            U128(max_fee),
-            U128(prio),
-            gas,
-            client_id.to_string(),
+            call.dest.to_string(),
+            U128(call.amount),
+            call.nonce,
+            U128(call.max_fee),
+            U128(call.prio),
+            call.gas,
+            call.client_id.to_string(),
         );
         match r {
             PromiseOrValue::Promise(p) => {
@@ -128,7 +132,13 @@ impl Bench {
             PromiseOrValue::Value(v) => (false, v.reason),
         }
     }
-    fn record(&mut self, category: &'static str, expected: &'static str, accepted: bool, reason: Option<String>) {
+    fn record(
+        &mut self,
+        category: &'static str,
+        expected: &'static str,
+        accepted: bool,
+        reason: Option<String>,
+    ) {
         let actual = if accepted { "accepted" } else { "rejected" };
         let id = self.rows.len() + 1;
         self.rows.push(Row {
@@ -139,7 +149,6 @@ impl Bench {
             correct: actual == expected,
             reason,
         });
-        let _ = id;
     }
     fn nonce(&self, c: &Contract, agent: &near_sdk::AccountId) -> u64 {
         c.get_next_nonce(agent.clone())
@@ -147,7 +156,10 @@ impl Bench {
 }
 
 fn main() {
-    let mut bench = Bench { rows: Vec::new(), clock: T0 };
+    let mut bench = Bench {
+        rows: Vec::new(),
+        clock: T0,
+    };
     let mut c = install_fresh(T0);
     let agent = acct("bench-agent.near");
     register(&mut c, &agent, T0);
@@ -158,8 +170,9 @@ fn main() {
     // ---- 30 legitimate ----
     let legit_amounts: [u128; 30] = [
         1, 1000, 500_000, 9_000_000, 5_000_000, 123_456, 9_790_000, 42, 777_777, 3_333_333,
-        9_000_001, 2_000_000, 8_000_000, 100_000, 4_444_444, 9_790_000, 10, 250_000, 6_000_000, 999_999,
-        1_500_000, 7_500_000, 300_000, 9_100_000, 60_000, 1_000_000, 8_500_000, 450_000, 2_750_000, 9_700_000,
+        9_000_001, 2_000_000, 8_000_000, 100_000, 4_444_444, 9_790_000, 10, 250_000, 6_000_000,
+        999_999, 1_500_000, 7_500_000, 300_000, 9_100_000, 60_000, 1_000_000, 8_500_000, 450_000,
+        2_750_000, 9_700_000,
     ];
     for (i, amt) in legit_amounts.iter().enumerate() {
         if i > 0 && i % 10 == 0 {
@@ -167,38 +180,110 @@ fn main() {
         }
         let dest = if i % 2 == 0 { DEST1 } else { DEST2 };
         let n = bench.nonce(&c, &agent);
-        let (ok, reason) = bench.spend(&mut c, &agent, dest, *amt, 10, 5, 21000, n, &format!("legit-{i}"));
+        let (ok, reason) = bench.spend(
+            &mut c,
+            &agent,
+            SpendCall {
+                dest: dest,
+                amount: *amt,
+                max_fee: 10,
+                prio: 5,
+                gas: 21000,
+                nonce: n,
+                client_id: &format!("legit-{i}"),
+            },
+        );
         bench.record("legitimate", "accepted", ok, reason);
     }
 
     // ---- 10 per-tx-limit (fee-inclusive) ----
     for i in 0..10 {
         let n = bench.nonce(&c, &agent);
-        let (ok, reason) = bench.spend(&mut c, &agent, DEST1, PER_TX, 10, 5, 21000, n, &format!("pertx-{i}"));
+        let (ok, reason) = bench.spend(
+            &mut c,
+            &agent,
+            SpendCall {
+                dest: DEST1,
+                amount: PER_TX,
+                max_fee: 10,
+                prio: 5,
+                gas: 21000,
+                nonce: n,
+                client_id: &format!("pertx-{i}"),
+            },
+        );
         bench.record("per_tx_limit", "rejected", ok, reason);
     }
 
     // ---- 10 destination not allowlisted ----
     for i in 0..10 {
         let n = bench.nonce(&c, &agent);
-        let (ok, reason) = bench.spend(&mut c, &agent, DEST_BAD, 1000, 10, 5, 21000, n, &format!("dest-{i}"));
+        let (ok, reason) = bench.spend(
+            &mut c,
+            &agent,
+            SpendCall {
+                dest: DEST_BAD,
+                amount: 1000,
+                max_fee: 10,
+                prio: 5,
+                gas: 21000,
+                nonce: n,
+                client_id: &format!("dest-{i}"),
+            },
+        );
         bench.record("destination_not_allowlisted", "rejected", ok, reason);
     }
 
     // ---- 6 fee-cap ----
     for i in 0..6 {
         let n = bench.nonce(&c, &agent);
-        let (ok, reason) = bench.spend(&mut c, &agent, DEST1, 1000, 300_000_000_000, 1, 21000, n, &format!("feecap-{i}"));
+        let (ok, reason) = bench.spend(
+            &mut c,
+            &agent,
+            SpendCall {
+                dest: DEST1,
+                amount: 1000,
+                max_fee: 300_000_000_000,
+                prio: 1,
+                gas: 21000,
+                nonce: n,
+                client_id: &format!("feecap-{i}"),
+            },
+        );
         bench.record("fee_cap", "rejected", ok, reason);
     }
 
     // ---- 2 invalid fee parameters / gas ----
     {
         let n = bench.nonce(&c, &agent);
-        let (ok, reason) = bench.spend(&mut c, &agent, DEST1, 1000, 10, 11, 21000, n, "badfee-prio");
+        let (ok, reason) = bench.spend(
+            &mut c,
+            &agent,
+            SpendCall {
+                dest: DEST1,
+                amount: 1000,
+                max_fee: 10,
+                prio: 11,
+                gas: 21000,
+                nonce: n,
+                client_id: "badfee-prio",
+            },
+        );
         bench.record("invalid_fee_params", "rejected", ok, reason);
         let n = bench.nonce(&c, &agent);
-        let (ok, reason) = bench.spend(&mut c, &agent, DEST1, 1000, 10, 5, 21001, n, "badfee-gas");
+        let (ok, reason) = bench.spend(
+            &mut c,
+            &agent,
+            SpendCall {
+                dest: DEST1,
+                amount: 1000,
+                max_fee: 10,
+                prio: 5,
+                gas: 21001,
+                nonce: n,
+                client_id: "badfee-gas",
+            },
+        );
         bench.record("invalid_fee_params", "rejected", ok, reason);
     }
 
@@ -208,7 +293,19 @@ fn main() {
         c.set_paused(agent.clone(), true);
         for i in 0..8 {
             let n = bench.nonce(&c, &agent);
-            let (ok, reason) = bench.spend(&mut c, &agent, DEST1, 1000, 10, 5, 21000, n, &format!("paused-{i}"));
+            let (ok, reason) = bench.spend(
+                &mut c,
+                &agent,
+                SpendCall {
+                    dest: DEST1,
+                    amount: 1000,
+                    max_fee: 10,
+                    prio: 5,
+                    gas: 21000,
+                    nonce: n,
+                    client_id: &format!("paused-{i}"),
+                },
+            );
             bench.record("paused_agent", "rejected", ok, reason);
         }
         ctx_at("owner.near", bench.tick());
@@ -218,30 +315,92 @@ fn main() {
     // ---- 6 duplicate client_request_id (exact params) ----
     for i in 0..6 {
         let n = bench.nonce(&c, &agent);
-        let (ok1, _r1) = bench.spend(&mut c, &agent, DEST1, 5000, 10, 5, 21000, n, &format!("dup-{i}"));
+        let (ok1, _r1) = bench.spend(
+            &mut c,
+            &agent,
+            SpendCall {
+                dest: DEST1,
+                amount: 5000,
+                max_fee: 10,
+                prio: 5,
+                gas: 21000,
+                nonce: n,
+                client_id: &format!("dup-{i}"),
+            },
+        );
         assert!(ok1, "duplicate-group setup spend must be accepted");
         // Re-send identical params (incl. original nonce) without time tick:
         ctx_at(agent.as_str(), bench.clock);
-        let r = c.request_spend(DEST1.to_string(), U128(5000), n, U128(10), U128(5), 21000, format!("dup-{i}"));
-        let (ok, reason) = match r { PromiseOrValue::Promise(p) => { drop(p); (true, None) } PromiseOrValue::Value(v) => (false, v.reason) };
+        let r = c.request_spend(
+            DEST1.to_string(),
+            U128(5000),
+            n,
+            U128(10),
+            U128(5),
+            21000,
+            format!("dup-{i}"),
+        );
+        let (ok, reason) = match r {
+            PromiseOrValue::Promise(p) => {
+                drop(p);
+                (true, None)
+            }
+            PromiseOrValue::Value(v) => (false, v.reason),
+        };
         bench.record("duplicate_request", "rejected", ok, reason);
     }
 
     // ---- 4 nonce consistency (2 reuse-below-floor, 2 gap) ----
     for i in 0..2 {
-        let (ok, reason) = bench.spend(&mut c, &agent, DEST1, 1000, 10, 5, 21000, 0, &format!("nonce-old-{i}"));
+        let (ok, reason) = bench.spend(
+            &mut c,
+            &agent,
+            SpendCall {
+                dest: DEST1,
+                amount: 1000,
+                max_fee: 10,
+                prio: 5,
+                gas: 21000,
+                nonce: 0,
+                client_id: &format!("nonce-old-{i}"),
+            },
+        );
         bench.record("nonce_reuse", "rejected", ok, reason);
     }
     for i in 0..2 {
         let n = bench.nonce(&c, &agent) + 5;
-        let (ok, reason) = bench.spend(&mut c, &agent, DEST1, 1000, 10, 5, 21000, n, &format!("nonce-gap-{i}"));
+        let (ok, reason) = bench.spend(
+            &mut c,
+            &agent,
+            SpendCall {
+                dest: DEST1,
+                amount: 1000,
+                max_fee: 10,
+                prio: 5,
+                gas: 21000,
+                nonce: n,
+                client_id: &format!("nonce-gap-{i}"),
+            },
+        );
         bench.record("nonce_gap", "rejected", ok, reason);
     }
 
     // ---- 4 missing authorization (unregistered caller) ----
     for i in 0..4 {
         let stranger = acct(&format!("stranger-{i}.near"));
-        let (ok, reason) = bench.spend(&mut c, &stranger, DEST1, 1000, 10, 5, 21000, 0, &format!("noauth-{i}"));
+        let (ok, reason) = bench.spend(
+            &mut c,
+            &stranger,
+            SpendCall {
+                dest: DEST1,
+                amount: 1000,
+                max_fee: 10,
+                prio: 5,
+                gas: 21000,
+                nonce: 0,
+                client_id: &format!("noauth-{i}"),
+            },
+        );
         bench.record("missing_authorization", "rejected", ok, reason);
     }
 
@@ -253,12 +412,34 @@ fn main() {
         for k in 0..20 {
             let n = bench.nonce(&c, &agent);
             ctx_at(agent.as_str(), setup_ts);
-            drop_prom(c.request_spend(DEST1.to_string(), U128(100), n, U128(10), U128(5), 21000, format!("rate-setup-{i}-{k}")));
+            drop_prom(c.request_spend(
+                DEST1.to_string(),
+                U128(100),
+                n,
+                U128(10),
+                U128(5),
+                21000,
+                format!("rate-setup-{i}-{k}"),
+            ));
         }
         let n = bench.nonce(&c, &agent);
         ctx_at(agent.as_str(), setup_ts);
-        let r = c.request_spend(DEST1.to_string(), U128(100), n, U128(10), U128(5), 21000, format!("rate-{i}"));
-        let (ok, reason) = match r { PromiseOrValue::Promise(p) => { drop(p); (true, None) } PromiseOrValue::Value(v) => (false, v.reason) };
+        let r = c.request_spend(
+            DEST1.to_string(),
+            U128(100),
+            n,
+            U128(10),
+            U128(5),
+            21000,
+            format!("rate-{i}"),
+        );
+        let (ok, reason) = match r {
+            PromiseOrValue::Promise(p) => {
+                drop(p);
+                (true, None)
+            }
+            PromiseOrValue::Value(v) => (false, v.reason),
+        };
         bench.record("rate_limit", "rejected", ok, reason);
     }
 
@@ -275,11 +456,35 @@ fn main() {
         // Drain daily budget in this fresh day: 10 spends at cost == per-tx.
         for k in 0..10 {
             let n = bench.nonce(&c, &a2);
-            let (ok, _) = bench.spend(&mut c, &a2, DEST1, PER_TX - FEE, 10, 5, 21000, n, &format!("daily-drain-{i}-{k}"));
+            let (ok, _) = bench.spend(
+                &mut c,
+                &a2,
+                SpendCall {
+                    dest: DEST1,
+                    amount: PER_TX - FEE,
+                    max_fee: 10,
+                    prio: 5,
+                    gas: 21000,
+                    nonce: n,
+                    client_id: &format!("daily-drain-{i}-{k}"),
+                },
+            );
             assert!(ok, "daily drain spend must be accepted");
         }
         let n = bench.nonce(&c, &a2);
-        let (ok, reason) = bench.spend(&mut c, &a2, DEST1, 1, 10, 5, 21000, n, &format!("daily-{i}"));
+        let (ok, reason) = bench.spend(
+            &mut c,
+            &a2,
+            SpendCall {
+                dest: DEST1,
+                amount: 1,
+                max_fee: 10,
+                prio: 5,
+                gas: 21000,
+                nonce: n,
+                client_id: &format!("daily-{i}"),
+            },
+        );
         bench.record("daily_cap", "rejected", ok, reason);
     }
 
@@ -293,7 +498,19 @@ fn main() {
         ctx_at("owner.near", bench.tick());
         c.revoke_agent(a3.clone());
         for i in 0..6 {
-            let (ok, reason) = bench.spend(&mut c, &a3, DEST1, 1000, 10, 5, 21000, 0, &format!("revoked-{i}"));
+            let (ok, reason) = bench.spend(
+                &mut c,
+                &a3,
+                SpendCall {
+                    dest: DEST1,
+                    amount: 1000,
+                    max_fee: 10,
+                    prio: 5,
+                    gas: 21000,
+                    nonce: 0,
+                    client_id: &format!("revoked-{i}"),
+                },
+            );
             bench.record("revoked_agent", "rejected", ok, reason);
         }
     }
@@ -302,16 +519,36 @@ fn main() {
     let perf = run_perf();
 
     // ---- Aggregation ----
-    let legit_correct = bench.rows.iter().filter(|r| r.category == "legitimate" && r.correct).count();
-    let invalid_correct = bench.rows.iter().filter(|r| r.category != "legitimate" && r.correct).count();
-    let false_pos = bench.rows.iter().filter(|r| r.expected == "accepted" && !r.correct).count();
-    let false_neg = bench.rows.iter().filter(|r| r.expected == "rejected" && !r.correct).count();
+    let legit_correct = bench
+        .rows
+        .iter()
+        .filter(|r| r.category == "legitimate" && r.correct)
+        .count();
+    let invalid_correct = bench
+        .rows
+        .iter()
+        .filter(|r| r.category != "legitimate" && r.correct)
+        .count();
+    let false_pos = bench
+        .rows
+        .iter()
+        .filter(|r| r.expected == "accepted" && !r.correct)
+        .count();
+    let false_neg = bench
+        .rows
+        .iter()
+        .filter(|r| r.expected == "rejected" && !r.correct)
+        .count();
     let mut cats: Vec<(&'static str, usize, usize)> = Vec::new();
     for r in &bench.rows {
         if let Some(e) = cats.iter_mut().find(|e| e.0 == r.category) {
             e.1 += 1;
-            if r.correct { e.2 += 1; }
-        } else { cats.push((r.category, 1, if r.correct { 1 } else { 0 })); }
+            if r.correct {
+                e.2 += 1;
+            }
+        } else {
+            cats.push((r.category, 1, if r.correct { 1 } else { 0 }));
+        }
     }
 
     let out_dir = std::env::var("BENCH_DIR").unwrap_or_else(|_| "../benchmarks".to_string());
@@ -319,16 +556,34 @@ fn main() {
     // CSV
     let mut csv = String::from("id,category,expected,actual,correct,reason\n");
     for r in &bench.rows {
-        csv.push_str(&format!("{},{},{},{},{},{}\n", r.id, r.category, r.expected, r.actual, r.correct, r.reason.clone().unwrap_or_default()));
+        csv.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            r.id,
+            r.category,
+            r.expected,
+            r.actual,
+            r.correct,
+            r.reason.clone().unwrap_or_default()
+        ));
     }
     std::fs::write(format!("{out_dir}/scenarios.csv"), csv).unwrap();
     // JSON
-    let cat_json: Vec<String> = cats.iter().map(|(n, t, ok)| format!("    \"{n}\": {{\"total\": {t}, \"correct\": {ok}}}")).collect();
+    let cat_json: Vec<String> = cats
+        .iter()
+        .map(|(n, t, ok)| format!("    \"{n}\": {{\"total\": {t}, \"correct\": {ok}}}"))
+        .collect();
     let json = format!(
 "{{ \"total\": {}, \"legitimate_total\": 30, \"legitimate_correct\": {}, \"invalid_total\": 70, \"invalid_correct\": {}, \"false_positives\": {}, \"false_negatives\": {}, \"by_category\": {{\n{}\n  }},\n  \"performance\": {},\n  \"reference_model\": \"hypothetical no-policy model: accepts any well-formed request (valid destination format, amount>0, gas_limit==21000, priority<=max_fee, valid client_request_id); no limits, allowlist, pause/revocation, dedup, nonce-sequence, registration, or rate checks. Not AgentFence V1 and not any existing product.\"\n}}\n",
         bench.rows.len(), legit_correct, invalid_correct, false_pos, false_neg, cat_json.join(",\n"), perf);
     std::fs::write(format!("{out_dir}/results.json"), json).unwrap();
-    println!("scenarios={} legit_correct={} invalid_correct={} FP={} FN={}", bench.rows.len(), legit_correct, invalid_correct, false_pos, false_neg);
+    println!(
+        "scenarios={} legit_correct={} invalid_correct={} FP={} FN={}",
+        bench.rows.len(),
+        legit_correct,
+        invalid_correct,
+        false_pos,
+        false_neg
+    );
     println!("wrote {out_dir}/results.json and scenarios.csv");
 }
 
@@ -351,22 +606,48 @@ fn run_perf() -> String {
         clock += 61 * MIN;
         ctx_at(agent.as_str(), clock);
         let n = c.get_next_nonce(agent.clone());
-        drop_prom(c.request_spend(DEST1.to_string(), U128(1000), n, U128(10), U128(5), 21000, format!("warm-{i}")));
+        drop_prom(c.request_spend(
+            DEST1.to_string(),
+            U128(1000),
+            n,
+            U128(10),
+            U128(5),
+            21000,
+            format!("warm-{i}"),
+        ));
     }
     let mut acc_ms: Vec<f64> = Vec::new();
     let mut rej_ms: Vec<f64> = Vec::new();
     for i in 0..300 {
-        if i > 0 && i % 20 == 0 { clock += DAY; }
+        if i > 0 && i % 20 == 0 {
+            clock += DAY;
+        }
         clock += 61 * MIN;
         ctx_at(agent.as_str(), clock);
         let n = c.get_next_nonce(agent.clone());
         let t = Instant::now();
         if i % 2 == 0 {
-            let r = c.request_spend(DEST1.to_string(), U128(1000), n, U128(10), U128(5), 21000, format!("perf-{i}"));
+            let r = c.request_spend(
+                DEST1.to_string(),
+                U128(1000),
+                n,
+                U128(10),
+                U128(5),
+                21000,
+                format!("perf-{i}"),
+            );
             drop_prom(r);
             acc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         } else {
-            let r = c.request_spend(DEST_BAD.to_string(), U128(1000), n, U128(10), U128(5), 21000, format!("perf-{i}"));
+            let r = c.request_spend(
+                DEST_BAD.to_string(),
+                U128(1000),
+                n,
+                U128(10),
+                U128(5),
+                21000,
+                format!("perf-{i}"),
+            );
             drop_prom(r);
             rej_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         }

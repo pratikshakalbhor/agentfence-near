@@ -6,7 +6,9 @@ A policy-enforced treasury for AI agents on NEAR using **NEAR Chain Signatures**
 
 > **Status notice:** AgentFence is a **testnet prototype / security-engineering project**, not audited production software. **Signing does not prove Ethereum settlement.**
 >
-> **Security evidence:** [Internal security assessment (V2)](docs/security-assessment-v2.md) · [Live testnet verification evidence (D4.2)](docs/testnet-verification-v2.md) — 267-test inventory; live NEAR testnet MPC signing and independent local signature recovery verified for the current WASM; **no production-readiness certification**.
+> **Security evidence:** [Internal security assessment (V2)](docs/security-assessment-v2.md) · [Live testnet verification evidence (D4.2)](docs/testnet-verification-v2.md) · [Benchmarks (Phase 4A)](docs/benchmark-report-v2.md) · [Release notes v2.0.0-preview.1](docs/release-notes-v2.md) — 268-test inventory (Rust 84, SDK 148, CLI 26, MCP 10); live NEAR testnet MPC signing and independent local signature recovery verified for the previously deployed `BAC591F5…` WASM (the current dependency-patched `3C9782B2…` build is live-UNVERIFIED); **no production-readiness certification**.
+>
+> **Benchmarks (local, mocked):** 100 labeled scenarios — 30/30 legitimate accepted, 70/70 policy-violating rejected (0 false positives/negatives on that suite; hypothetical no-policy reference: 68 false negatives). Native mocked `request_spend` latency: accepted p50 ≈0.30–0.35 ms, rejected p50 ≈0.15–0.17 ms across runs — local execution timings only, **not** live blockchain latency.
 
 - Historical V1 Sepolia transaction produced end to end (prior V1 contract, not the V2 artifact):
   [`0x388bc609…08126`](https://sepolia.etherscan.io/tx/0x388bc60903b143229dfdd9b3000c10b0a051d3a61668e340aaa7d45799608126)
