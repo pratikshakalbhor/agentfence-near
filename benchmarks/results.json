@@ -1,0 +1,22 @@
+{ "total": 100, "legitimate_total": 30, "legitimate_correct": 30, "invalid_total": 70, "invalid_correct": 70, "false_positives": 0, "false_negatives": 0, "by_category": {
+    "legitimate": {"total": 30, "correct": 30},
+    "per_tx_limit": {"total": 10, "correct": 10},
+    "destination_not_allowlisted": {"total": 10, "correct": 10},
+    "fee_cap": {"total": 6, "correct": 6},
+    "invalid_fee_params": {"total": 2, "correct": 2},
+    "paused_agent": {"total": 8, "correct": 8},
+    "duplicate_request": {"total": 6, "correct": 6},
+    "nonce_reuse": {"total": 2, "correct": 2},
+    "nonce_gap": {"total": 2, "correct": 2},
+    "missing_authorization": {"total": 4, "correct": 4},
+    "rate_limit": {"total": 4, "correct": 4},
+    "daily_cap": {"total": 10, "correct": 10},
+    "revoked_agent": {"total": 6, "correct": 6}
+  },
+  "performance": {
+    "accepted": {"samples": 150, "min_ms": 0.251, "p50_ms": 0.299, "p95_ms": 0.490, "max_ms": 1.010},
+    "rejected": {"samples": 150, "min_ms": 0.095, "p50_ms": 0.145, "p95_ms": 0.175, "max_ms": 0.303},
+    "kind": "native mocked execution (near-sdk MockedBlockchain), request_spend call only; NOT live blockchain latency"
+  },
+  "reference_model": "hypothetical no-policy model: accepts any well-formed request (valid destination format, amount>0, gas_limit==21000, priority<=max_fee, valid client_request_id); no limits, allowlist, pause/revocation, dedup, nonce-sequence, registration, or rate checks. Not AgentFence V1 and not any existing product."
+}

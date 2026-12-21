@@ -1,0 +1,101 @@
+id,category,expected,actual,correct,reason
+1,legitimate,accepted,accepted,true,
+2,legitimate,accepted,accepted,true,
+3,legitimate,accepted,accepted,true,
+4,legitimate,accepted,accepted,true,
+5,legitimate,accepted,accepted,true,
+6,legitimate,accepted,accepted,true,
+7,legitimate,accepted,accepted,true,
+8,legitimate,accepted,accepted,true,
+9,legitimate,accepted,accepted,true,
+10,legitimate,accepted,accepted,true,
+11,legitimate,accepted,accepted,true,
+12,legitimate,accepted,accepted,true,
+13,legitimate,accepted,accepted,true,
+14,legitimate,accepted,accepted,true,
+15,legitimate,accepted,accepted,true,
+16,legitimate,accepted,accepted,true,
+17,legitimate,accepted,accepted,true,
+18,legitimate,accepted,accepted,true,
+19,legitimate,accepted,accepted,true,
+20,legitimate,accepted,accepted,true,
+21,legitimate,accepted,accepted,true,
+22,legitimate,accepted,accepted,true,
+23,legitimate,accepted,accepted,true,
+24,legitimate,accepted,accepted,true,
+25,legitimate,accepted,accepted,true,
+26,legitimate,accepted,accepted,true,
+27,legitimate,accepted,accepted,true,
+28,legitimate,accepted,accepted,true,
+29,legitimate,accepted,accepted,true,
+30,legitimate,accepted,accepted,true,
+31,per_tx_limit,rejected,rejected,true,exceeds per_tx_limit
+32,per_tx_limit,rejected,rejected,true,exceeds per_tx_limit
+33,per_tx_limit,rejected,rejected,true,exceeds per_tx_limit
+34,per_tx_limit,rejected,rejected,true,exceeds per_tx_limit
+35,per_tx_limit,rejected,rejected,true,exceeds per_tx_limit
+36,per_tx_limit,rejected,rejected,true,exceeds per_tx_limit
+37,per_tx_limit,rejected,rejected,true,exceeds per_tx_limit
+38,per_tx_limit,rejected,rejected,true,exceeds per_tx_limit
+39,per_tx_limit,rejected,rejected,true,exceeds per_tx_limit
+40,per_tx_limit,rejected,rejected,true,exceeds per_tx_limit
+41,destination_not_allowlisted,rejected,rejected,true,destination not allowlisted
+42,destination_not_allowlisted,rejected,rejected,true,destination not allowlisted
+43,destination_not_allowlisted,rejected,rejected,true,destination not allowlisted
+44,destination_not_allowlisted,rejected,rejected,true,destination not allowlisted
+45,destination_not_allowlisted,rejected,rejected,true,destination not allowlisted
+46,destination_not_allowlisted,rejected,rejected,true,destination not allowlisted
+47,destination_not_allowlisted,rejected,rejected,true,destination not allowlisted
+48,destination_not_allowlisted,rejected,rejected,true,destination not allowlisted
+49,destination_not_allowlisted,rejected,rejected,true,destination not allowlisted
+50,destination_not_allowlisted,rejected,rejected,true,destination not allowlisted
+51,fee_cap,rejected,rejected,true,fee exceeds max_fee_cap
+52,fee_cap,rejected,rejected,true,fee exceeds max_fee_cap
+53,fee_cap,rejected,rejected,true,fee exceeds max_fee_cap
+54,fee_cap,rejected,rejected,true,fee exceeds max_fee_cap
+55,fee_cap,rejected,rejected,true,fee exceeds max_fee_cap
+56,fee_cap,rejected,rejected,true,fee exceeds max_fee_cap
+57,invalid_fee_params,rejected,rejected,true,invalid fee parameters
+58,invalid_fee_params,rejected,rejected,true,invalid gas_limit
+59,paused_agent,rejected,rejected,true,agent is paused
+60,paused_agent,rejected,rejected,true,agent is paused
+61,paused_agent,rejected,rejected,true,agent is paused
+62,paused_agent,rejected,rejected,true,agent is paused
+63,paused_agent,rejected,rejected,true,agent is paused
+64,paused_agent,rejected,rejected,true,agent is paused
+65,paused_agent,rejected,rejected,true,agent is paused
+66,paused_agent,rejected,rejected,true,agent is paused
+67,duplicate_request,rejected,rejected,true,duplicate client_request_id
+68,duplicate_request,rejected,rejected,true,duplicate client_request_id
+69,duplicate_request,rejected,rejected,true,duplicate client_request_id
+70,duplicate_request,rejected,rejected,true,duplicate client_request_id
+71,duplicate_request,rejected,rejected,true,duplicate client_request_id
+72,duplicate_request,rejected,rejected,true,duplicate client_request_id
+73,nonce_reuse,rejected,rejected,true,nonce already used or below floor
+74,nonce_reuse,rejected,rejected,true,nonce already used or below floor
+75,nonce_gap,rejected,rejected,true,nonce must be sequential
+76,nonce_gap,rejected,rejected,true,nonce must be sequential
+77,missing_authorization,rejected,rejected,true,no policy for agent
+78,missing_authorization,rejected,rejected,true,no policy for agent
+79,missing_authorization,rejected,rejected,true,no policy for agent
+80,missing_authorization,rejected,rejected,true,no policy for agent
+81,rate_limit,rejected,rejected,true,rate limit exceeded
+82,rate_limit,rejected,rejected,true,rate limit exceeded
+83,rate_limit,rejected,rejected,true,rate limit exceeded
+84,rate_limit,rejected,rejected,true,rate limit exceeded
+85,daily_cap,rejected,rejected,true,exceeds daily_cap
+86,daily_cap,rejected,rejected,true,exceeds daily_cap
+87,daily_cap,rejected,rejected,true,exceeds daily_cap
+88,daily_cap,rejected,rejected,true,exceeds daily_cap
+89,daily_cap,rejected,rejected,true,exceeds daily_cap
+90,daily_cap,rejected,rejected,true,exceeds daily_cap
+91,daily_cap,rejected,rejected,true,exceeds daily_cap
+92,daily_cap,rejected,rejected,true,exceeds daily_cap
+93,daily_cap,rejected,rejected,true,exceeds daily_cap
+94,daily_cap,rejected,rejected,true,exceeds daily_cap
+95,revoked_agent,rejected,rejected,true,agent is revoked
+96,revoked_agent,rejected,rejected,true,agent is revoked
+97,revoked_agent,rejected,rejected,true,agent is revoked
+98,revoked_agent,rejected,rejected,true,agent is revoked
+99,revoked_agent,rejected,rejected,true,agent is revoked
+100,revoked_agent,rejected,rejected,true,agent is revoked
