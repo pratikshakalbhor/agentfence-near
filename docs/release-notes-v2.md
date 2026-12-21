@@ -51,11 +51,15 @@ against the derived address, and only then may broadcast. Full detail:
   guardian, revocation, policy-version invalidation, ownership transfer,
   timelocks, global config versioning, governance capacity, rate limits,
   checked arithmetic, pending-deposit accounting).
-- Hosted GitHub Actions evidence at the time of writing: TypeScript CI
-  green on Linux + Windows and Rust CI green at the pre-benchmark-example
-  checkpoint (see GitHub run history); the benchmark example added in
-  Phase 4A is covered by the same all-targets Clippy configuration —
-  confirm the latest hosted run before tagging.
+- Hosted GitHub Actions evidence: TypeScript CI green on Linux + Windows;
+  Rust CI **succeeded at `fa1ba43` in 10m 11s** — formatting, Clippy
+  (including the Phase 4A benchmark example under `--all-targets`),
+  full locked test suite, WASM build, ABI verification, and artifact
+  upload all PASS. The hosted Linux WASM (658,975 bytes, SHA-256
+  `43ACABCE…1E92`, Rust 1.99.1, Cargo.lock SHA-256 `04D44F67…`) differs
+  from the local Windows build (`3C9782B2…`, 658,894 bytes); the exact
+  cause of that difference is unverified and cross-platform
+  reproducibility is not claimed.
 - Live NEAR testnet (D4.2) for the previously deployed artifact
   (`BAC591F5…`, 649,382 bytes): fresh deployment with fetched-code digest
   match, timelock governance, FCK negative probes (method/receiver/deposit
@@ -81,11 +85,13 @@ against the derived address, and only then may broadcast. Full detail:
   exported functions (+ `memory`), Cargo.lock SHA-256 `04D44F67…`.
   **This patched binary has not been live-testnet verified (UNVERIFIED)**
   and must not be conflated with the deployed `BAC591F5…` artifact.
-- Hosted cargo-audit artifact contents were not accessible without GitHub
-  authentication during preparation of these notes, so the hosted findings
-  are **UNVERIFIED** here; the local triage expectation after this patch is
-  the two deferred items below plus three unmaintained warnings
-  (`wee_alloc`, `chrono`, `unsafe-libyaml`).
+- Hosted Cargo audit (cargo-audit 0.23.0, 299 dependencies scanned)
+  confirms **2 vulnerabilities and 3 allowed warnings** remain — counts
+  matching the local triage expectation below, with `crypto-bigint`
+  RUSTSEC-2026-0387 individually confirmed. The second vulnerability and
+  the three warning identities are **not** individually confirmed without
+  their full logs; the reachability assessment and residual risks in the
+  security assessment are preserved unchanged.
 - Deferred (upstream-blocked, native-test-only scope):
   RUSTSEC-2026-0387 (`crypto-bigint` 0.5.5) and RUSTSEC-2026-0620
   (`curve25519-dalek` 4.1.3 AVX-512) — absent from the production WASM

@@ -47,6 +47,18 @@ verified (NotBroadcast / Unverified).
   deployed/testnet-verified `BAC591F5…` artifact; its live testnet
   verification status is **UNVERIFIED**. Historical deployment hashes in
   this document and the testnet report are preserved unchanged.
+- **Hosted confirmation (commit `fa1ba43`):** GitHub Rust CI succeeded
+  (10m 11s: formatting, Clippy, full locked tests, WASM build, ABI
+  verification, artifact upload all PASS). The hosted Linux WASM differs
+  from the local Windows build — 658,975 bytes, SHA-256
+  `43ACABCE38960F6BB584F48B01EA170F5579B7DEB8C304D9978B57646FBD1E92`
+  (Rust 1.99.1, Linux x86_64, same Cargo.lock digest `04D44F67…`); the
+  exact cause of the Windows/Linux difference remains unverified and
+  cross-platform reproducibility is not claimed. Hosted cargo-audit
+  (0.23.0, 299 dependencies) confirms 2 vulnerabilities and 3 allowed
+  warnings remain, with `crypto-bigint` RUSTSEC-2026-0387 individually
+  confirmed; the second vulnerability and warning identities are not
+  individually confirmed without their full logs.
 - Out of scope: production/mainnet deployment, ERC-20, distributed
   coordination, TEEs, NEAR Intents, reputation systems (none implemented).
 

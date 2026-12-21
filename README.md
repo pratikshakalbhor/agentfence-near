@@ -130,10 +130,10 @@ Previously deployed and live-verified V2 artifact (`feat/agentfence-v2-governanc
 - Exported functions: **45** (plus the `memory` export)
 
 Dependency-patched artifact (Phase 3F.3-B lockfile-only updates — `serde_json` 1.0.157, `serde` family 1.0.230, `pin-project-lite` 0.2.19; 83 Rust tests pass; **live testnet verification status: UNVERIFIED** — this binary has not been deployed; it is not identical to the deployed `BAC591F5…` artifact above):
-- Size: **658,894 bytes**
-- SHA-256: **`3C9782B248763E5AC2B1ADC36A9DEFA32E6FFDDFADF239AEB0BBAB651B678C38`**
-- Cargo.lock SHA-256: `04D44F67FB7D381F8F02908FEE51C11533E845C92CA742524C8D54D7005B04B1`
-- Exported functions: **45** (plus the `memory` export), names identical to the accepted ABI
+- Local Windows build: **658,894 bytes**, SHA-256 **`3C9782B248763E5AC2B1ADC36A9DEFA32E6FFDDFADF239AEB0BBAB651B678C38`**
+- Hosted Linux build (GitHub Actions at `fa1ba43`, Rust 1.99.1, Linux x86_64): **658,975 bytes**, SHA-256 **`43ACABCE38960F6BB584F48B01EA170F5579B7DEB8C304D9978B57646FBD1E92`** — a different binary from the local Windows build; the exact cause of the Windows/Linux difference remains **unverified**, and cross-platform reproducibility is **not** claimed
+- Cargo.lock SHA-256 (identical in both builds): `04D44F67FB7D381F8F02908FEE51C11533E845C92CA742524C8D54D7005B04B1`
+- Exported functions: **45** (plus the `memory` export), names identical to the accepted ABI in both builds
 
 Historical frozen-ABI artifact (`c1e62185bbe47a4358c33e0112386ec649e3f99a`, preserved for provenance — not the current artifact):
 - Size: **647,565 bytes**
@@ -294,15 +294,20 @@ changes. Current npm audit state (verified locally at the D5 checkpoint):
 packages; remaining findings are moderate/low only, confined to the
 sdk/agent production trees (13 entries each: stream-json, uuid,
 elliptic, and @near-js/* transitive items — see
-`docs/security-assessment-v2.md`). CLI and MCP audit clean. Hosted CI
-results are reported per-run in GitHub Actions; no success is claimed
-here without a successful hosted run. WASM provenance: the accepted local baseline is SHA-256
-`BAC591F5…38F` (649,382 bytes, built and verified locally and on testnet);
-a CI build on a different platform/toolchain may legitimately differ —
-`verify-wasm.sh` reports any such difference explicitly and does not
-overwrite the accepted digest or claim reproducibility. Export *names*
-must always match the accepted ABI. No CI status badge is shown until a
-GitHub-hosted run has actually succeeded.
+`docs/security-assessment-v2.md`). CLI and MCP audit clean. Hosted CI has
+now succeeded: Rust CI at `fa1ba43` passed formatting, Clippy, the full
+locked test suite, WASM build, ABI verification, and artifact upload
+(10m 11s); TypeScript CI is green on Linux and Windows. The hosted
+Cargo audit (cargo-audit 0.23.0, 299 dependencies) confirms **2
+vulnerabilities and 3 allowed warnings** remaining — counts matching the
+documented residuals, with `crypto-bigint` RUSTSEC-2026-0387 individually
+confirmed; the second vulnerability and the three warning identities are
+not individually confirmed without their full logs. WASM provenance: the
+historical deployed baseline is SHA-256 `BAC591F5…38F` (649,382 bytes);
+the dependency-patched Linux and Windows builds differ from each other
+and from it (see artifact list above) — `verify-wasm.sh` reports any such
+difference explicitly and does not overwrite accepted digests or claim
+reproducibility. Export *names* must always match the accepted ABI.
 
 ---
 
