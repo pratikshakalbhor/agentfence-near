@@ -1092,6 +1092,7 @@ export class AgentFence {
         'reconcileUpdate',
         'authorizeManualRetry',
         'recoverInterruptedSubmission',
+        'recoverPreparedIntent',
         'getPermissionReport',
         'close',
       ] as const;

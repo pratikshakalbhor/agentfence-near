@@ -301,6 +301,27 @@ export interface PaymentIntentStore {
     scopeKey: string,
     operatorConfirmedProcessStopped: boolean,
   ): PaymentIntentRecord;
+  /**
+   * Explicit operator recovery for an interrupted `Prepared` intent that holds
+   * execution locks but has NO persisted attempt/submission evidence.
+   *
+   * Trust assumption: the operator confirms the original execution process has
+   * stopped and that no supported execution path submitted this intent. In the
+   * supported SDK transport, attempt evidence is persisted (markSignedLocal)
+   * before any network submission, so `Prepared` + zero attempts + null tx
+   * evidence proves no submission occurred via that transport.
+   *
+   * On success the intent moves irreversibly to `FinalizedFailure` (local
+   * abort; never reused/retryable), ownership is invalidated, and ONLY this
+   * intent's locks are deleted. Allocated NEAR nonces are preserved (never
+   * rolled back). No signing, submission, or automatic retry occurs.
+   */
+  recoverPreparedIntent(params: {
+    scopeKey: string;
+    expectedVersion: number;
+    ownerToken: string;
+    operatorConfirmedProcessStopped: boolean;
+  }): PaymentIntentRecord;
   getPermissionReport(): StorePermissionsReport;
   close(): void;
 }
@@ -1676,6 +1697,113 @@ export class SqlitePaymentIntentStore implements PaymentIntentStore {
         .prepare("UPDATE execution_locks SET state = 'ambiguous' WHERE scope_key = ?")
         .run(scopeKey);
       return this.requireCasUpdate(scopeKey, existing.version, res.changes);
+    });
+  }
+
+  recoverPreparedIntent(params: {
+    scopeKey: string;
+    expectedVersion: number;
+    ownerToken: string;
+    operatorConfirmedProcessStopped: boolean;
+  }): PaymentIntentRecord {
+    if (!params.operatorConfirmedProcessStopped) {
+      throw new Error(
+        'explicit Prepared recovery requires confirmation that the original execution process has stopped',
+      );
+    }
+    if (!params.ownerToken) {
+      throw new Error('stale owner token rejected in recoverPreparedIntent');
+    }
+    const now = Date.now();
+    return this.withImmediateTx(() => {
+      const existing = this.selectByScopeKey(params.scopeKey);
+      if (!existing) throw new Error('payment intent not found');
+      if (existing.state !== 'Prepared') {
+        throw new Error(
+          `cannot recover Prepared intent in state ${existing.state} (only Prepared with no attempt evidence is eligible)`,
+        );
+      }
+      if (existing.version !== params.expectedVersion) {
+        throw new Error('stale version rejected in recoverPreparedIntent');
+      }
+      if (existing.ownerToken !== params.ownerToken) {
+        throw new Error('stale owner token rejected in recoverPreparedIntent');
+      }
+      // Pre-submission safety: no persisted attempt and no submission evidence.
+      // Any attempt row, NEAR tx hash, or signed-local fields mean the intent
+      // progressed beyond this recovery point and must NOT be lock-released.
+      const attemptRow = this.db
+        .prepare('SELECT COUNT(*) AS n FROM payment_attempts WHERE scope_key = ?')
+        .get(params.scopeKey) as { n?: number } | undefined;
+      if (Number(attemptRow?.n ?? 0) > 0) {
+        throw new Error('refusing Prepared recovery: persisted attempt evidence exists');
+      }
+      if (
+        existing.nearTxHash !== null ||
+        existing.evmNonce !== null ||
+        existing.nearAccessKeyNonce !== null ||
+        existing.nearPublicKey !== null
+      ) {
+        throw new Error('refusing Prepared recovery: submission/signing evidence exists on intent');
+      }
+      // Exact lock-set validation (before any mutation): the intent's recorded
+      // evmSenderScope + nearKeyScope must be present, distinct, and held by
+      // lock rows belonging to THIS intent with the current owner token in
+      // 'active' state. Any missing/partial/mismatched/unexpected lock fails
+      // closed and rolls back the whole transaction.
+      const expectedScopes = [existing.evmSenderScope, existing.nearKeyScope];
+      if (
+        expectedScopes.some((s) => typeof s !== 'string' || s.trim() === '') ||
+        expectedScopes[0] === expectedScopes[1]
+      ) {
+        throw new Error('refusing Prepared recovery: recorded execution lock scopes missing or inconsistent');
+      }
+      const lockRows = this.db
+        .prepare('SELECT lock_scope, scope_key, owner_token, state FROM execution_locks WHERE scope_key = ?')
+        .all(params.scopeKey) as Array<Record<string, unknown>>;
+      if (lockRows.length !== expectedScopes.length) {
+        throw new Error('refusing Prepared recovery: execution lock set does not exactly match recorded scopes');
+      }
+      for (const lockScope of expectedScopes) {
+        const byScope = this.db
+          .prepare('SELECT scope_key, owner_token, state FROM execution_locks WHERE lock_scope = ?')
+          .get(lockScope) as { scope_key?: string; owner_token?: string; state?: string } | undefined;
+        if (!byScope || byScope.scope_key !== params.scopeKey) {
+          throw new Error('refusing Prepared recovery: expected lock held by another intent or missing');
+        }
+        if (byScope.owner_token !== existing.ownerToken) {
+          throw new Error('refusing Prepared recovery: lock owner token mismatch');
+        }
+        if (byScope.state !== 'active') {
+          throw new Error('refusing Prepared recovery: lock state is not active');
+        }
+        const mine = lockRows.find((r) => String(r.lock_scope) === lockScope);
+        if (!mine || String(mine.owner_token) !== existing.ownerToken || String(mine.state) !== 'active') {
+          throw new Error('refusing Prepared recovery: inconsistent lock record for scope');
+        }
+      }
+      assertValidIntentTransition(existing.state, 'FinalizedFailure');
+      const res = this.db
+        .prepare(
+          `UPDATE payment_intents SET
+            state = 'FinalizedFailure',
+            owner_token = NULL,
+            near_finality = 'unknown',
+            last_error = 'explicit operator recovery of interrupted Prepared intent (original process confirmed stopped, no attempt evidence); local abort, manual review required',
+            version = version + 1,
+            updated_at_ms = ?
+           WHERE scope_key = ? AND version = ? AND state = 'Prepared' AND owner_token = ?`,
+        )
+        .run(now, params.scopeKey, params.expectedVersion, params.ownerToken);
+      const record = this.requireCasUpdate(params.scopeKey, params.expectedVersion, res.changes);
+      // CAS succeeded: release ONLY this intent's locks, verifying the delete
+      // affected exactly the validated lock set. NEAR nonce allocation history
+      // (near_key_nonces) is intentionally preserved, never rolled back.
+      const del = this.db.prepare('DELETE FROM execution_locks WHERE scope_key = ?').run(params.scopeKey);
+      if (Number(del.changes) !== expectedScopes.length) {
+        throw new Error('refusing Prepared recovery: lock deletion did not affect exactly the validated lock set');
+      }
+      return record;
     });
   }
 

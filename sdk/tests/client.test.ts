@@ -1300,7 +1300,7 @@ describe('D3.1 mandatory durable execution for pay()', () => {
       'releaseExecutionLocks', 'markLocksAmbiguous', 'allocateNearKeyNonce',
       'markSignedLocal', 'markSubmitting', 'markAmbiguous', 'markFinalizedSigned',
       'markFinalizedBlocked', 'markFinalizedFailure', 'reconcileUpdate',
-      'authorizeManualRetry', 'recoverInterruptedSubmission', 'getPermissionReport', 'close',
+      'authorizeManualRetry', 'recoverInterruptedSubmission', 'recoverPreparedIntent', 'getPermissionReport', 'close',
     ] as const;
     const customStore = Object.fromEntries(
       requiredMethods.map((method) => [method, vi.fn()]),

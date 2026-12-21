@@ -862,6 +862,339 @@ describe('SqlitePaymentIntentStore (Phase 3B.1)', () => {
     ).toThrowError(/ambiguous/);
   });
 
+  it('D3.2: crash after dual-lock + NEAR nonce allocation recovers Prepared intent only with confirmation, correct token/version, and no attempt evidence', () => {
+    const a = createIntent('inv:crash', 'req-crash').record;
+    const nearLock = 'near_key:testnet|agent.testnet|pk-crash';
+    const acq = store.acquireExecutionLock({
+      scopeKey: a.scopeKey,
+      expectedVersion: a.version,
+      lockScopes: [EVM_LOCK, nearLock],
+      evmSenderScope: EVM_LOCK,
+      nearKeyScope: nearLock,
+    });
+    // Crash window after NEAR nonce allocation, before signing persistence.
+    expect(store.allocateNearKeyNonce('testnet', 'agent.testnet', 'pk-crash', 40n)).toBe(41n);
+    // Unrelated intent holding a DIFFERENT lock scope.
+    const b = createIntent('inv:crash-other', 'req-crash-other').record;
+    const otherLock = 'evm_sender:11155111|0x9999999999999999999999999999999999999999';
+    store.acquireExecutionLock({
+      scopeKey: b.scopeKey,
+      expectedVersion: b.version,
+      lockScopes: [otherLock],
+    });
+    const crashedVersion = acq.record.version;
+    const crashedToken = acq.ownerToken;
+
+    // Deterministic crash + restart: close and reopen the same file-backed DB.
+    store.close();
+    const restarted = new SqlitePaymentIntentStore(dbPath);
+    try {
+      const rec = restarted.getByScope('testnet', 'contract.testnet', 'agent.testnet', 'inv:crash')!;
+      expect(rec.state).toBe('Prepared');
+      expect(rec.nearTxHash).toBeNull();
+      expect(restarted.getAttempts(a.scopeKey)).toHaveLength(0);
+      expect(restarted.getExecutionLocks(a.scopeKey)).toHaveLength(2);
+
+      // Rejection: no operator confirmation.
+      expect(() =>
+        restarted.recoverPreparedIntent({
+          scopeKey: a.scopeKey,
+          expectedVersion: crashedVersion,
+          ownerToken: crashedToken,
+          operatorConfirmedProcessStopped: false,
+        }),
+      ).toThrow(/original execution process has stopped/);
+      // Rejection: stale owner token.
+      expect(() =>
+        restarted.recoverPreparedIntent({
+          scopeKey: a.scopeKey,
+          expectedVersion: crashedVersion,
+          ownerToken: 'not-the-owner',
+          operatorConfirmedProcessStopped: true,
+        }),
+      ).toThrow(/owner token/);
+      // Rejection: stale version.
+      expect(() =>
+        restarted.recoverPreparedIntent({
+          scopeKey: a.scopeKey,
+          expectedVersion: crashedVersion - 1,
+          ownerToken: crashedToken,
+          operatorConfirmedProcessStopped: true,
+        }),
+      ).toThrow(/version/);
+      expect(restarted.getExecutionLocks(a.scopeKey)).toHaveLength(2);
+
+      // Valid explicit recovery: terminal local abort, only A's locks released.
+      const recovered = restarted.recoverPreparedIntent({
+        scopeKey: a.scopeKey,
+        expectedVersion: crashedVersion,
+        ownerToken: crashedToken,
+        operatorConfirmedProcessStopped: true,
+      });
+      expect(recovered.state).toBe('FinalizedFailure');
+      expect(recovered.ownerToken).toBeNull();
+      expect(restarted.getExecutionLocks(a.scopeKey)).toHaveLength(0);
+      expect(restarted.getExecutionLocks(b.scopeKey)).toHaveLength(1);
+      // Zero attempts created by recovery (no signing/submission evidence).
+      expect(restarted.getAttempts(a.scopeKey)).toHaveLength(0);
+
+      // Allocated NEAR nonce preserved, never rolled back.
+      expect(restarted.allocateNearKeyNonce('testnet', 'agent.testnet', 'pk-crash', 40n)).toBe(42n);
+
+      // Stale token/version can no longer sign against the recovered intent.
+      expect(() =>
+        restarted.markSignedLocal({
+          scopeKey: a.scopeKey,
+          expectedVersion: crashedVersion,
+          ownerToken: crashedToken,
+          evmNonce: 0,
+          maxFeePerGas: '1000',
+          maxPriorityFeePerGas: '100',
+          gasLimit: 21000,
+          paramsHash: a.intentParamsHash,
+          nearPublicKey: 'pk',
+          nearAccessKeyNonce: '42',
+          nearTxHash: 'tx-after-recovery',
+          nearKeyScope: nearLock,
+        }),
+      ).toThrow();
+
+      // A subsequent legitimate new intent can acquire the released scopes.
+      const c = restarted
+        .createOrLoadPrepared({
+          network: 'testnet',
+          contractAccount: 'contract.testnet',
+          agentAccount: 'agent.testnet',
+          intentId: 'inv:crash-next',
+          clientRequestId: 'req-crash-next',
+          destination: DEST,
+          amountWei: '1000',
+          chainId: 11155111,
+        })
+        .record;
+      const acqC = restarted.acquireExecutionLock({
+        scopeKey: c.scopeKey,
+        expectedVersion: c.version,
+        lockScopes: [EVM_LOCK, nearLock],
+        evmSenderScope: EVM_LOCK,
+        nearKeyScope: nearLock,
+      });
+      expect(acqC.ownerToken).toBeTruthy();
+      expect(restarted.getExecutionLocks(c.scopeKey)).toHaveLength(2);
+    } finally {
+      restarted.close();
+    }
+  });
+
+  it('D3.2: recovery rejects SignedLocal/Submitting/Ambiguous/terminal intents (existing protections unchanged)', () => {
+    const a = createIntent('inv:crash-signed', 'req-crash-signed').record;
+    const acq = store.acquireExecutionLock({
+      scopeKey: a.scopeKey,
+      expectedVersion: a.version,
+      lockScopes: [EVM_LOCK],
+    });
+    const s = store.markSignedLocal({
+      scopeKey: a.scopeKey,
+      expectedVersion: acq.record.version,
+      ownerToken: acq.ownerToken,
+      evmNonce: 0,
+      maxFeePerGas: '1000',
+      maxPriorityFeePerGas: '100',
+      gasLimit: 21000,
+      paramsHash: a.intentParamsHash,
+      nearPublicKey: 'pk',
+      nearAccessKeyNonce: '1',
+      nearTxHash: 'tx-crash-signed',
+      nearKeyScope: 'nk',
+    });
+    // SignedLocal (attempt evidence exists): Prepared recovery must refuse.
+    expect(() =>
+      store.recoverPreparedIntent({
+        scopeKey: a.scopeKey,
+        expectedVersion: s.record.version,
+        ownerToken: acq.ownerToken,
+        operatorConfirmedProcessStopped: true,
+      }),
+    ).toThrow(/only Prepared/);
+    const sub = store.markSubmitting({
+      scopeKey: a.scopeKey,
+      expectedVersion: s.record.version,
+      ownerToken: acq.ownerToken,
+      attemptId: s.attempt.attemptId,
+    });
+    expect(() =>
+      store.recoverPreparedIntent({
+        scopeKey: a.scopeKey,
+        expectedVersion: sub.version,
+        ownerToken: acq.ownerToken,
+        operatorConfirmedProcessStopped: true,
+      }),
+    ).toThrow(/only Prepared/);
+    const amb = store.markAmbiguous({
+      scopeKey: a.scopeKey,
+      expectedVersion: sub.version,
+      ownerToken: acq.ownerToken,
+      lastError: 'test ambiguous',
+      attemptId: s.attempt.attemptId,
+    });
+    expect(() =>
+      store.recoverPreparedIntent({
+        scopeKey: a.scopeKey,
+        expectedVersion: amb.version,
+        ownerToken: acq.ownerToken,
+        operatorConfirmedProcessStopped: true,
+      }),
+    ).toThrow(/only Prepared/);
+    // Locks remain held (ambiguous semantics unchanged).
+    expect(store.getExecutionLocks(a.scopeKey).length).toBeGreaterThan(0);
+  });
+
+  it('D3.2.1: Prepared recovery requires exact dual-lock set; tampered/missing/mismatched locks reject with zero mutation', () => {
+    type Tamper = (raw: DatabaseSync, s: { scopeKey: string; evm: string; near: string }) => void;
+    const scenarios: Array<{ name: string; tamper: Tamper }> = [
+      {
+        name: 'valid',
+        tamper: () => undefined,
+      },
+      {
+        name: 'both-missing',
+        tamper: (raw, s) => raw.prepare('DELETE FROM execution_locks WHERE scope_key = ?').run(s.scopeKey),
+      },
+      {
+        name: 'missing-near',
+        tamper: (raw, s) => raw.prepare('DELETE FROM execution_locks WHERE lock_scope = ?').run(s.near),
+      },
+      {
+        name: 'missing-evm',
+        tamper: (raw, s) => raw.prepare('DELETE FROM execution_locks WHERE lock_scope = ?').run(s.evm),
+      },
+      {
+        name: 'token-mismatch',
+        tamper: (raw, s) =>
+          raw.prepare('UPDATE execution_locks SET owner_token = ? WHERE scope_key = ?').run('other-owner', s.scopeKey),
+      },
+      {
+        name: 'scope-mismatch',
+        tamper: (raw, s) =>
+          raw.prepare('UPDATE execution_locks SET scope_key = ? WHERE lock_scope = ?').run('other-intent-scope', s.near),
+      },
+      {
+        name: 'wrong-state',
+        tamper: (raw, s) =>
+          raw.prepare('UPDATE execution_locks SET state = ? WHERE lock_scope = ?').run('ambiguous', s.evm),
+      },
+      {
+        name: 'unexpected-extra',
+        tamper: (raw, s) =>
+          raw
+            .prepare('INSERT INTO execution_locks (lock_scope, scope_key, owner_token, state, acquired_at_ms) VALUES (?, ?, ?, ?, 1000)')
+            .run('near_key:testnet|agent.testnet|pk-extra', s.scopeKey, 'tok', 'active'),
+      },
+    ];
+
+    for (const sc of scenarios) {
+      const intentId = `inv:lock-${sc.name}`;
+      const evm = `evm_sender:11155111|0x${sc.name.padEnd(40, '7').slice(0, 40)}`;
+      const near = `near_key:testnet|agent.testnet|pk-${sc.name}`;
+      const created = store
+        .createOrLoadPrepared({
+          network: 'testnet',
+          contractAccount: 'contract.testnet',
+          agentAccount: 'agent.testnet',
+          intentId,
+          clientRequestId: `req-lock-${sc.name}`,
+          destination: DEST,
+          amountWei: '1000',
+          chainId: 11155111,
+        })
+        .record;
+      const acq = store.acquireExecutionLock({
+        scopeKey: created.scopeKey,
+        expectedVersion: created.version,
+        lockScopes: [evm, near],
+        evmSenderScope: evm,
+        nearKeyScope: near,
+      });
+      expect(store.allocateNearKeyNonce('testnet', 'agent.testnet', `pk-${sc.name}`, 40n)).toBe(41n);
+      store.close();
+
+      const raw = new DatabaseSync(dbPath);
+      try {
+        raw.exec('PRAGMA busy_timeout = 5000;');
+        sc.tamper(raw, { scopeKey: created.scopeKey, evm, near });
+      } finally {
+        raw.close();
+      }
+      store = new SqlitePaymentIntentStore(dbPath);
+
+      const before = store.getByScope('testnet', 'contract.testnet', 'agent.testnet', intentId)!;
+      const locksBefore = store.getExecutionLocks(created.scopeKey);
+      const attemptsBefore = store.getAttempts(created.scopeKey).length;
+      const attemptRecovery = () =>
+        store.recoverPreparedIntent({
+          scopeKey: created.scopeKey,
+          expectedVersion: acq.record.version,
+          ownerToken: acq.ownerToken,
+          operatorConfirmedProcessStopped: true,
+        });
+
+      if (sc.name === 'valid') {
+        const recovered = attemptRecovery();
+        expect(recovered.state).toBe('FinalizedFailure');
+        expect(store.getExecutionLocks(created.scopeKey)).toHaveLength(0);
+        // Stale markSubmitting after successful recovery must fail.
+        expect(() =>
+          store.markSubmitting({
+            scopeKey: created.scopeKey,
+            expectedVersion: acq.record.version,
+            ownerToken: acq.ownerToken,
+            attemptId: 'att-does-not-exist',
+          }),
+        ).toThrow();
+      } else {
+        expect(attemptRecovery, sc.name).toThrow(/lock/i);
+        const after = store.getByScope('testnet', 'contract.testnet', 'agent.testnet', intentId)!;
+        expect(after.state).toBe(before.state);
+        expect(after.version).toBe(before.version);
+        expect(after.ownerToken).toBe(before.ownerToken);
+        expect(store.getExecutionLocks(created.scopeKey)).toEqual(locksBefore);
+        expect(store.getAttempts(created.scopeKey)).toHaveLength(attemptsBefore);
+      }
+      // Nonce allocation preserved (41 allocated pre-crash; next is 42, never rolled back).
+      expect(store.allocateNearKeyNonce('testnet', 'agent.testnet', `pk-${sc.name}`, 40n)).toBe(42n);
+      store.close();
+      store = new SqlitePaymentIntentStore(dbPath);
+    }
+
+    // Lockless unowned Prepared intent: recovery rejected without mutation.
+    const unowned = store
+      .createOrLoadPrepared({
+        network: 'testnet',
+        contractAccount: 'contract.testnet',
+        agentAccount: 'agent.testnet',
+        intentId: 'inv:lock-unowned',
+        clientRequestId: 'req-lock-unowned',
+        destination: DEST,
+        amountWei: '1000',
+        chainId: 11155111,
+      })
+      .record;
+    expect(() =>
+      store.recoverPreparedIntent({
+        scopeKey: unowned.scopeKey,
+        expectedVersion: unowned.version,
+        ownerToken: 'some-token',
+        operatorConfirmedProcessStopped: true,
+      }),
+    ).toThrow();
+    const afterUnowned = store.getByScope('testnet', 'contract.testnet', 'agent.testnet', 'inv:lock-unowned')!;
+    expect(afterUnowned.state).toBe('Prepared');
+    expect(afterUnowned.version).toBe(unowned.version);
+    expect(afterUnowned.ownerToken).toBeNull();
+    expect(store.getExecutionLocks(unowned.scopeKey)).toHaveLength(0);
+    expect(store.getAttempts(unowned.scopeKey)).toHaveLength(0);
+  });
+
   it('F06: fails closed with redacted error on corrupted DB and reports platform permission status honestly', () => {
     const report = store.getPermissionReport();
     expect(report.platform).toBe(process.platform);
