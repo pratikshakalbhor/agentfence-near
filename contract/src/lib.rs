@@ -2180,7 +2180,7 @@ fn hex_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use near_sdk::test_utils::{testing_env_with_promise_results, VMContextBuilder};
+    use near_sdk::test_utils::VMContextBuilder;
     use near_sdk::{testing_env, PromiseResult};
     use proptest::prelude::*;
     use std::collections::HashMap;
@@ -2237,7 +2237,13 @@ mod tests {
             .prepaid_gas(Gas::from_tgas(400))
             .account_balance(NearToken::from_near(DEFAULT_BALANCE_NEAR))
             .build();
-        testing_env_with_promise_results(context, promise_result);
+        testing_env!(
+            context,
+            near_sdk::test_vm_config(),
+            near_sdk::RuntimeFeesConfig::test(),
+            Default::default(),
+            vec![promise_result]
+        );
     }
 
     fn fence_as(predecessor: &str) -> Contract {
@@ -4753,7 +4759,7 @@ mod tests {
             },
         );
         c.allowlist
-            .insert(Contract::allowlist_key(&agent, &EVM_DEST.to_string()));
+            .insert(Contract::allowlist_key(&agent, EVM_DEST));
         ctx_at("agent.near", T);
         agent
     }
@@ -4761,26 +4767,30 @@ mod tests {
     /// Spend using the next sequential nonce and a unique client_request_id.
     /// Sets the call context to the agent so env::predecessor_account_id()
     /// inside request_spend resolves to the registered agent.
-    fn prop_spend(
-        c: &mut Contract,
-        agent: &AccountId,
-        dest: &str,
+    struct PropSpendParams<'a> {
+        dest: &'a str,
         amount: u128,
         max_fee_per_gas: u128,
         max_priority_fee_per_gas: u128,
         gas_limit: u64,
-        client_request_id: &str,
+        client_request_id: &'a str,
+    }
+
+    fn prop_spend(
+        c: &mut Contract,
+        agent: &AccountId,
+        params: PropSpendParams<'_>,
     ) -> PromiseOrValue<SpendResult> {
         ctx_at(agent.as_str(), T);
         let nonce = c.get_next_nonce(agent.clone());
         c.request_spend(
-            dest.to_string(),
-            U128(amount),
+            params.dest.to_string(),
+            U128(params.amount),
             nonce,
-            U128(max_fee_per_gas),
-            U128(max_priority_fee_per_gas),
-            gas_limit,
-            client_request_id.to_string(),
+            U128(params.max_fee_per_gas),
+            U128(params.max_priority_fee_per_gas),
+            params.gas_limit,
+            params.client_request_id.to_string(),
         )
     }
 
@@ -4847,8 +4857,10 @@ mod tests {
             let client_id = format!("prop-p01-{}-{}", amount, max_fee_per_gas);
             let spent_before = c.get_spent_today(agent.clone());
             let result = prop_spend(
-                &mut c, &agent, EVM_DEST, amount, max_fee_per_gas,
-                max_priority_fee_per_gas, ETH_TRANSFER_GAS_LIMIT, &client_id,
+                &mut c, &agent, PropSpendParams {
+                    dest: EVM_DEST, amount, max_fee_per_gas,
+                    max_priority_fee_per_gas, gas_limit: ETH_TRANSFER_GAS_LIMIT, client_request_id: &client_id,
+                },
             );
 
             match expected {
@@ -4900,8 +4912,10 @@ mod tests {
                 );
 
                 let result = prop_spend(
-                    &mut c, &agent, EVM_DEST, amount, max_fee_per_gas,
-                    max_priority_fee_per_gas, ETH_TRANSFER_GAS_LIMIT, &client_id,
+                    &mut c, &agent, PropSpendParams {
+                        dest: EVM_DEST, amount, max_fee_per_gas,
+                        max_priority_fee_per_gas, gas_limit: ETH_TRANSFER_GAS_LIMIT, client_request_id: &client_id,
+                    },
                 );
 
                 match expected {
@@ -4946,8 +4960,10 @@ mod tests {
             let client_id = format!("prop-p03-{}-{}", max_fee_per_gas, gas_limit);
             let spent_before = c.get_spent_today(agent.clone());
             let result = prop_spend(
-                &mut c, &agent, EVM_DEST, amount, max_fee_per_gas,
-                max_priority_fee_per_gas, gas_limit, &client_id,
+                &mut c, &agent, PropSpendParams {
+                    dest: EVM_DEST, amount, max_fee_per_gas,
+                    max_priority_fee_per_gas, gas_limit, client_request_id: &client_id,
+                },
             );
 
             match expected {
@@ -4985,8 +5001,10 @@ mod tests {
 
             // First call with this ID should succeed (all checks pass).
             let result1 = prop_spend(
-                &mut c, &agent, EVM_DEST, amount1, DEFAULT_MAX_FEE_PER_GAS,
-                DEFAULT_MAX_FEE_PER_GAS, ETH_TRANSFER_GAS_LIMIT, &client_id,
+                &mut c, &agent, PropSpendParams {
+                    dest: EVM_DEST, amount: amount1, max_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS,
+                    max_priority_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS, gas_limit: ETH_TRANSFER_GAS_LIMIT, client_request_id: &client_id,
+                },
             );
             prop_assert!(matches!(result1, PromiseOrValue::Promise(_)));
             let spent_after_first = c.get_spent_today(agent.clone());
@@ -4994,8 +5012,10 @@ mod tests {
             // Second call with same client_id but different nonce (auto-incremented)
             // -> "client_request_id reused with conflicting parameters".
             let result2 = unwrap_value(prop_spend(
-                &mut c, &agent, EVM_DEST, amount1, DEFAULT_MAX_FEE_PER_GAS,
-                DEFAULT_MAX_FEE_PER_GAS, ETH_TRANSFER_GAS_LIMIT, &client_id,
+                &mut c, &agent, PropSpendParams {
+                    dest: EVM_DEST, amount: amount1, max_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS,
+                    max_priority_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS, gas_limit: ETH_TRANSFER_GAS_LIMIT, client_request_id: &client_id,
+                },
             ));
             prop_assert_eq!(result2.decision, Decision::Blocked);
             prop_assert_eq!(
@@ -5007,8 +5027,10 @@ mod tests {
             // Same ID, different amount -> also "client_request_id reused with conflicting parameters".
             if amount1 != amount2 {
                 let result3 = unwrap_value(prop_spend(
-                    &mut c, &agent, EVM_DEST, amount2, DEFAULT_MAX_FEE_PER_GAS,
-                    DEFAULT_MAX_FEE_PER_GAS, ETH_TRANSFER_GAS_LIMIT, &client_id,
+                    &mut c, &agent, PropSpendParams {
+                        dest: EVM_DEST, amount: amount2, max_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS,
+                        max_priority_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS, gas_limit: ETH_TRANSFER_GAS_LIMIT, client_request_id: &client_id,
+                    },
                 ));
                 prop_assert_eq!(result3.decision, Decision::Blocked);
                 prop_assert_eq!(
@@ -5040,8 +5062,10 @@ mod tests {
 
             let spent_before = c.get_spent_today(agent.clone());
             let result = prop_spend(
-                &mut c, &agent, EVM_DEST, 100u128, DEFAULT_MAX_FEE_PER_GAS,
-                DEFAULT_MAX_FEE_PER_GAS, ETH_TRANSFER_GAS_LIMIT, &dest_id,
+                &mut c, &agent, PropSpendParams {
+                    dest: EVM_DEST, amount: 100u128, max_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS,
+                    max_priority_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS, gas_limit: ETH_TRANSFER_GAS_LIMIT, client_request_id: &dest_id,
+                },
             );
 
             match id_kind {
@@ -5246,8 +5270,10 @@ mod tests {
 
             let spent_before = c.get_spent_today(agent.clone());
             let result = prop_spend(
-                &mut c, &agent, &dest, 100u128, DEFAULT_MAX_FEE_PER_GAS,
-                DEFAULT_MAX_FEE_PER_GAS, ETH_TRANSFER_GAS_LIMIT, "prop-p06",
+                &mut c, &agent, PropSpendParams {
+                    dest: &dest, amount: 100u128, max_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS,
+                    max_priority_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS, gas_limit: ETH_TRANSFER_GAS_LIMIT, client_request_id: "prop-p06",
+                },
             );
 
             match dest_kind {
@@ -5259,7 +5285,7 @@ mod tests {
                         U128(spent_before.0 + 100u128 + DEFAULT_FEE_WEI)
                     );
                 }
-                1 | 2 | 3 | 4 => {
+                1..=4 => {
                     // All other destinations are rejected by request_spend
                     // (mixed case is not canonicalized for the raw allowlist key).
                     let spend_result = unwrap_value(result);
@@ -5337,7 +5363,7 @@ mod tests {
             }
 
             let agent_retained = c.get_governance_status().agent_retained_proposal_count;
-            prop_assert!(agent_retained <= MAX_PENDING_PROPOSALS_PER_AGENT as u64);
+            prop_assert!(agent_retained <= MAX_PENDING_PROPOSALS_PER_AGENT);
             prop_assert_eq!(agent_retained, created as u64);
             prop_assert!(created <= MAX_PENDING_PROPOSALS_PER_AGENT as u32);
             if num_proposals > MAX_PENDING_PROPOSALS_PER_AGENT as u32 {
@@ -5369,8 +5395,10 @@ mod tests {
             let client_id = format!("prop-p08-{}-{}", amount, max_fee_per_gas);
             let spent_before = c.get_spent_today(agent.clone());
             let result = prop_spend(
-                &mut c, &agent, EVM_DEST, amount, max_fee_per_gas,
-                max_fee_per_gas, ETH_TRANSFER_GAS_LIMIT, &client_id,
+                &mut c, &agent, PropSpendParams {
+                    dest: EVM_DEST, amount, max_fee_per_gas,
+                    max_priority_fee_per_gas: max_fee_per_gas, gas_limit: ETH_TRANSFER_GAS_LIMIT, client_request_id: &client_id,
+                },
             );
 
             match expected {
@@ -5417,12 +5445,14 @@ mod tests {
         let _ = prop_spend(
             &mut c,
             &agent1,
-            EVM_DEST,
-            100u128,
-            DEFAULT_MAX_FEE_PER_GAS,
-            DEFAULT_MAX_FEE_PER_GAS,
-            ETH_TRANSFER_GAS_LIMIT,
-            "iso-1",
+            PropSpendParams {
+                dest: EVM_DEST,
+                amount: 100u128,
+                max_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS,
+                max_priority_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS,
+                gas_limit: ETH_TRANSFER_GAS_LIMIT,
+                client_request_id: "iso-1",
+            },
         );
 
         // Agent 1's spent increases; agent 2's stays at zero.
@@ -5500,7 +5530,7 @@ mod tests {
             case_a.get_governance_status().agent_retained_proposal_count,
             1
         );
-        assert!(case_a.audit_log.len() > 0);
+        assert!(!case_a.audit_log.is_empty());
         assert!(case_a.policies.get(&agent).is_some());
         assert!(case_a
             .allowlist
@@ -5614,7 +5644,7 @@ mod tests {
             prop_assert!(c.get_request(0).unwrap().mpc_deposit_encumbered);
 
             match mode {
-                0 | 1 | 2 => {
+                0..=2 => {
                     for _ in 0..repeat_callbacks {
                         let bad_result = match mode {
                             0 => PromiseResult::Failed,
