@@ -2494,6 +2494,100 @@ mod tests {
         assert_eq!(c.get_pending_sign_count(), 0);
     }
 
+    fn assert_callback_boundary_ambiguous(invalid: SignResult) {
+        let mut c = fence();
+        let agent = account("agent.near");
+        setup_agent(&mut c, &agent, ONE_ETH, 2 * ONE_ETH, EVM_DEST);
+
+        ctx_at("agent.near", T);
+        assert_promise(&spend_req(&mut c, EVM_DEST, 100, 0, "cb-bound-0"));
+        assert_eq!(c.get_pending_sign_count(), 1);
+
+        let bytes = near_sdk::serde_json::to_vec(&invalid).unwrap();
+        let out = deliver_callback(&mut c, 0, T, PromiseResult::Successful(bytes.clone()));
+
+        assert_eq!(out.decision, Decision::Blocked);
+        assert_eq!(
+            out.reason.as_deref(),
+            Some("MPC response malformed or invalid; reservation and nonce kept locked")
+        );
+        let record = c.get_request(0).unwrap();
+        assert_eq!(record.status, RequestStatus::SigningAmbiguous);
+        assert!(!record.refunded);
+        assert_eq!(record.signature, None);
+        assert!(c.is_nonce_claimed(agent.clone(), 0));
+        assert_eq!(c.get_next_nonce(agent.clone()), 1);
+        assert_eq!(
+            c.get_spent_today(agent.clone()),
+            U128(100 + DEFAULT_FEE_WEI)
+        );
+        assert_eq!(c.get_pending_sign_count(), 0);
+
+        // Duplicate callback: idempotent ambiguous outcome, nothing released.
+        let dup = deliver_callback(&mut c, 0, T, PromiseResult::Successful(bytes));
+        assert_eq!(dup.decision, Decision::Blocked);
+        let record = c.get_request(0).unwrap();
+        assert_eq!(record.status, RequestStatus::SigningAmbiguous);
+        assert!(!record.refunded);
+        assert!(c.is_nonce_claimed(agent.clone(), 0));
+        assert_eq!(
+            c.get_spent_today(agent.clone()),
+            U128(100 + DEFAULT_FEE_WEI)
+        );
+        assert_eq!(c.get_pending_sign_count(), 0);
+    }
+
+    // recovery_id = 2 at callback level is already covered by
+    // structurally_invalid_signature_uses_ambiguous_callback_*.
+    #[test]
+    fn callback_r_zero_takes_ambiguous_path_without_refund_or_release() {
+        assert_callback_boundary_ambiguous(with_point_for_test(format!("02{}", "0".repeat(64))));
+    }
+
+    #[test]
+    fn callback_r_equal_n_takes_ambiguous_path_without_refund_or_release() {
+        assert_callback_boundary_ambiguous(with_point_for_test(format!(
+            "02{}",
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+        )));
+    }
+
+    #[test]
+    fn callback_r_above_n_takes_ambiguous_path_without_refund_or_release() {
+        assert_callback_boundary_ambiguous(with_point_for_test(format!("02{}", "f".repeat(64))));
+    }
+
+    #[test]
+    fn callback_s_zero_takes_ambiguous_path_without_refund_or_release() {
+        assert_callback_boundary_ambiguous(with_scalar_for_test("0".to_string()));
+    }
+
+    #[test]
+    fn callback_s_equal_n_takes_ambiguous_path_without_refund_or_release() {
+        assert_callback_boundary_ambiguous(with_scalar_for_test(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141".to_string(),
+        ));
+    }
+
+    #[test]
+    fn callback_s_above_n_takes_ambiguous_path_without_refund_or_release() {
+        assert_callback_boundary_ambiguous(with_scalar_for_test("f".repeat(64)));
+    }
+
+    fn with_point_for_test(affine_point: String) -> SignResult {
+        SignResult {
+            big_r: audit::AffinePoint { affine_point },
+            ..valid_sig()
+        }
+    }
+
+    fn with_scalar_for_test(scalar: String) -> SignResult {
+        SignResult {
+            s: audit::Scalar { scalar },
+            ..valid_sig()
+        }
+    }
+
     fn deliver_callback(
         c: &mut Contract,
         request_id: u64,
