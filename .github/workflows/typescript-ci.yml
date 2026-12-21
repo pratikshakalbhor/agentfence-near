@@ -49,8 +49,12 @@ jobs:
 
       # Build order mirrors the local file: dependencies:
       # cli/mcp/agent consume agentfence-sdk via file:../sdk, so the SDK is
-      # installed, typechecked, tested, and freshly built first. No stale
-      # dist output is reused (dist/ is gitignored build output).
+      # installed, typechecked, and freshly built first. The build MUST come
+      # before SDK tests: the multi-process intent-store tests spawn child
+      # processes importing dist/intent-store.js, which does not exist in a
+      # clean checkout until the SDK is built (hosted failure at
+      # f59583e, runs 50738361628). No stale dist output is reused
+      # (dist/ is gitignored build output).
       - name: SDK install (locked)
         working-directory: sdk
         run: npm ci
@@ -59,13 +63,13 @@ jobs:
         working-directory: sdk
         run: npm run typecheck
 
-      - name: SDK tests
-        working-directory: sdk
-        run: npm test
-
       - name: SDK fresh build
         working-directory: sdk
         run: npm run build
+
+      - name: SDK tests
+        working-directory: sdk
+        run: npm test
 
       - name: CLI install, typecheck, tests (fresh SDK dist)
         working-directory: cli

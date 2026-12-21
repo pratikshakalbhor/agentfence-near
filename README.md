@@ -121,8 +121,13 @@ near account delete-key <AGENT_ACCOUNT> <AGENT_FCK_PUBLIC_KEY> network-config te
 
 ## Frozen V2 Contract ABI (45 WASM Exports)
 
-Accepted V2 artifact (`feat/agentfence-v2-governance` @ `c1e62185bbe47a4358c33e0112386ec649e3f99a`):
+Current accepted V2 artifact (`feat/agentfence-v2-governance` @ `d4bb30dc2558001c46e90a57f6106d7d9e518443`, re-verified in D4.1/D4.2):
 - Path: `contract/target/wasm32-unknown-unknown/release/agentfence.wasm`
+- Size: **649,382 bytes**
+- SHA-256: **`BAC591F5F17CAF33625C36E4E8C22C9CC359E0C4936E8EA5D1D354859998B38F`**
+- Exported functions: **45** (plus the `memory` export)
+
+Historical frozen-ABI artifact (`c1e62185bbe47a4358c33e0112386ec649e3f99a`, preserved for provenance — not the current artifact):
 - Size: **647,565 bytes**
 - SHA-256: **`53D0D716FBE3480C314B957AE7009F2BAFB62174D79F713CB6C45200AC14CA5C`**
 - **Provenance note:** `53D0D716…` → `F53DF777…` difference has an **unresolved original cause** (baseline reproduction excluded C1 test-only changes under identical tested build conditions; not conclusively version-explained). `F53DF777…` → current `BAC591F5…` (649,382 bytes) is the expected production change from structural MPC signature validation. See SAF-10 in [`docs/security-assessment-v2.md`](docs/security-assessment-v2.md).
@@ -226,11 +231,13 @@ No private keys, signature scalars, or raw signed Ethereum transaction payloads 
 ## Repository Layout & Verification
 
 ```
-contract/    Rust (near-sdk 5), frozen 45-export V2 ABI — 54 tests
-sdk/         TypeScript SDK (agentfence-sdk) with lossless JSON & governance builders — 35 tests
+contract/    Rust (near-sdk 5), frozen 45-export V2 ABI — 83 tests
+sdk/         TypeScript SDK (agentfence-sdk) with lossless JSON & governance builders — 148 tests
 cli/         `agentfence` CLI (reads, NEP-297 event inspection, keychain-signed governance, owner-dashboard tests) — 26 tests
-mcp/         Stdio MCP server — EXACTLY 6 least-privilege tools — 9 tests
+mcp/         Stdio MCP server — EXACTLY 6 least-privilege tools — 10 tests
 agent/       LLM payment agent + prompt-injection demo (tsc --noEmit)
+
+Total test inventory: **267 tests** (83 Rust + 184 TypeScript: SDK 148, CLI 26, MCP 10).
 dashboard/   Static HTML/JS: Try it, Live log, Docs, read-only Owner panel
 scripts/     Testnet runbook, EVM helpers, hash verification
 docs/        Architecture, demo output, historical V1 broadcast transcript
@@ -274,7 +281,14 @@ above (SDK first, then CLI/MCP against the fresh `dist`).
 
 Dependency policy: advisories are reported, never auto-fixed
 (`npm audit fix --force` is prohibited); upgrades are separate reviewed
-changes. WASM provenance: the accepted local baseline is SHA-256
+changes. Current npm audit state (verified locally at the D5 checkpoint):
+**zero critical/high** in full and production-only audits for all four
+packages; remaining findings are moderate/low only, confined to the
+sdk/agent production trees (13 entries each: stream-json, uuid,
+elliptic, and @near-js/* transitive items — see
+`docs/security-assessment-v2.md`). CLI and MCP audit clean. Hosted CI
+results are reported per-run in GitHub Actions; no success is claimed
+here without a successful hosted run. WASM provenance: the accepted local baseline is SHA-256
 `BAC591F5…38F` (649,382 bytes, built and verified locally and on testnet);
 a CI build on a different platform/toolchain may legitimately differ —
 `verify-wasm.sh` reports any such difference explicitly and does not
