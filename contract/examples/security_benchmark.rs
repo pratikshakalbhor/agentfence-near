@@ -184,7 +184,7 @@ fn main() {
             &mut c,
             &agent,
             SpendCall {
-                dest: dest,
+                dest,
                 amount: *amt,
                 max_fee: 10,
                 prio: 5,
