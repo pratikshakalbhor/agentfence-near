@@ -5,9 +5,13 @@
 // secp256k1 private key. Only network seams (NEAR views, derive, nonce/fees,
 // MPC request, and broadcast) are mocked. Nothing is broadcast.
 import { describe, it, expect, vi } from 'vitest';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { privateKeyToAccount, sign } from 'viem/accounts';
 import {
   AgentFence,
+  SqlitePaymentIntentStore,
   attachSignature,
   buildUnsignedEvmTx,
   recoverSigner,
@@ -62,6 +66,9 @@ function makeCryptoClient() {
     contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
     agentAccount: 'agentfence-agent-9a9635f2.testnet',
     agentKey: 'ed25519:dummy',
+    intentStore: new SqlitePaymentIntentStore(
+      join(mkdtempSync(join(tmpdir(), 'agentfence-crypto-')), 'intents.sqlite'),
+    ),
   });
   const deps = (client as unknown as { deps: Record<string, unknown> }).deps;
   return { client, deps };
@@ -121,6 +128,7 @@ describe('genuine cryptographic verification (real attach/recover)', () => {
       to: '0x1111111111111111111111111111111111111111',
       amountWei: 50n,
       clientRequestId: 'crypto-test-0',
+      intentId: 'crypto-intent-0',
       broadcast: true,
     });
 
@@ -160,6 +168,7 @@ describe('genuine cryptographic verification (real attach/recover)', () => {
         to: '0x1111111111111111111111111111111111111111',
         amountWei: 50n,
         clientRequestId: 'crypto-test-0',
+      intentId: 'crypto-intent-0',
         broadcast: true,
       }),
     ).rejects.toMatchObject({ code: 'SIGNER_MISMATCH' });

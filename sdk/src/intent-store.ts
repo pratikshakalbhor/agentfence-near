@@ -41,7 +41,34 @@ export type AttemptOutcome =
   | 'tx_succeeded_unknown';
 
 export const U64_MAX = 18_446_744_073_709_551_615n;
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
+
+/**
+ * Shared persistent-SQLite path policy for durable payment execution.
+ *
+ * Accepts ordinary filesystem paths (absolute Windows/POSIX or relative).
+ * Rejects empty/whitespace paths, `:memory:`, and every SQLite `file:` URI
+ * configuration (including `file::memory:` and `?mode=memory` forms).
+ * SQLite URI paths are intentionally unsupported for durable intent storage.
+ * Path validation alone does not prove physical disk durability or protect
+ * against untrusted filesystem configuration.
+ */
+export function validatePersistentSqlitePath(dbPath: string): string {
+  if (typeof dbPath !== 'string' || dbPath.trim() === '') {
+    throw new Error('database path must be a non-empty persistent filesystem path');
+  }
+  const normalized = dbPath.trim().toLowerCase();
+  if (
+    normalized === ':memory:' ||
+    normalized.startsWith('file:') ||
+    normalized.includes('mode=memory')
+  ) {
+    throw new Error(
+      'SQLite URI and in-memory database paths are not supported; use a persistent filesystem path',
+    );
+  }
+  return dbPath;
+}
 
 export interface PaymentIntentRecord {
   scopeKey: string;
@@ -85,6 +112,10 @@ export interface PaymentAttemptRecord {
   nearTxHash: string;
   nearAccessKeyNonce: string;
   nearPublicKey: string;
+  /** Locally computed payload hash (lowercase hex, no 0x); null for legacy attempts. */
+  payloadHash: string | null;
+  /** Locally generated unsigned EVM tx (lowercase hex with 0x); null for legacy attempts. */
+  unsignedTx: string | null;
   nearFinality: NearFinalityState;
   receiptSummary: string | null;
   outcome: AttemptOutcome;
@@ -117,6 +148,10 @@ export interface MarkSignedLocalParams {
   maxPriorityFeePerGas: string;
   gasLimit: number;
   paramsHash: string;
+  /** Locally computed payload hash (hex, optional 0x). Required by the SDK payment path. */
+  payloadHash?: string;
+  /** Locally generated unsigned EVM transaction (hex, optional 0x). Required by the SDK payment path. */
+  unsignedTx?: string;
   nearPublicKey: string;
   nearAccessKeyNonce: string;
   nearTxHash: string;
@@ -212,7 +247,7 @@ export interface PaymentIntentStore {
   markFinalizedSigned(params: {
     scopeKey: string;
     expectedVersion: number;
-    ownerToken?: string;
+    ownerToken: string;
     contractDecision: ContractDecision;
     contractStatus: ContractSigningState | null;
     nearFinality: NearFinalityState;
@@ -399,6 +434,8 @@ CREATE TABLE IF NOT EXISTS payment_attempts (
     'tx_succeeded_allowed',
     'tx_succeeded_unknown'
   )),
+  payload_hash TEXT,
+  unsigned_tx TEXT,
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL,
   UNIQUE (scope_key, attempt_number)
@@ -477,6 +514,14 @@ function rowToAttempt(row: Record<string, unknown>): PaymentAttemptRecord {
     nearTxHash: String(row.near_tx_hash),
     nearAccessKeyNonce: String(row.near_access_key_nonce),
     nearPublicKey: String(row.near_public_key),
+    payloadHash:
+      row.payload_hash === null || row.payload_hash === undefined
+        ? null
+        : String(row.payload_hash),
+    unsignedTx:
+      row.unsigned_tx === null || row.unsigned_tx === undefined
+        ? null
+        : String(row.unsigned_tx),
     nearFinality: String(row.near_finality) as NearFinalityState,
     receiptSummary:
       row.receipt_summary === null || row.receipt_summary === undefined
@@ -517,6 +562,7 @@ export class SqlitePaymentIntentStore implements PaymentIntentStore {
   private permissionsReport: StorePermissionsReport;
 
   constructor(dbPath: string = defaultIntentDbPath()) {
+    validatePersistentSqlitePath(dbPath);
     this.dbPath = dbPath;
     const warnings: string[] = [];
     let dirMode: number | null = null;
@@ -789,6 +835,19 @@ export class SqlitePaymentIntentStore implements PaymentIntentStore {
         this.db
           .prepare('UPDATE payment_intents SET attempt_count = 1 WHERE scope_key = ?')
           .run(scopeKey);
+      }
+
+      // v3: add nullable payload-evidence columns to historical attempts.
+      // Legacy rows keep NULL evidence and must stay unresolved -- never invented.
+      const attemptCols = this.db
+        .prepare("PRAGMA table_info(payment_attempts);")
+        .all() as Array<{ name?: string }>;
+      const attemptColNames = new Set(attemptCols.map((c) => String(c.name)));
+      if (!attemptColNames.has('payload_hash')) {
+        this.db.exec('ALTER TABLE payment_attempts ADD COLUMN payload_hash TEXT;');
+      }
+      if (!attemptColNames.has('unsigned_tx')) {
+        this.db.exec('ALTER TABLE payment_attempts ADD COLUMN unsigned_tx TEXT;');
       }
 
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
@@ -1166,13 +1225,32 @@ export class SqlitePaymentIntentStore implements PaymentIntentStore {
       assertValidIntentTransition(existing.state, 'SignedLocal');
       const attemptNumber = existing.attemptCount + 1;
 
+      // Immutable local payment evidence (when supplied by the SDK payment
+      // path). Legacy direct store calls may omit it (stored NULL); such
+      // attempts can never finalize via reconciliation.
+      let payloadHash: string | null = null;
+      let unsignedTx: string | null = null;
+      if (params.payloadHash !== undefined || params.unsignedTx !== undefined) {
+        const rawPayload = (params.payloadHash ?? '').replace(/^0x/, '').toLowerCase();
+        const rawUnsigned = (params.unsignedTx ?? '').replace(/^0x/, '').toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(rawPayload)) {
+          throw new Error('markSignedLocal requires a valid 64-hex payloadHash');
+        }
+        if (!/^[0-9a-f]+$/.test(rawUnsigned) || rawUnsigned.length % 2 !== 0) {
+          throw new Error('markSignedLocal requires valid even-length unsignedTx hex');
+        }
+        payloadHash = rawPayload;
+        unsignedTx = `0x${rawUnsigned}`;
+      }
+
       this.db
         .prepare(
           `INSERT INTO payment_attempts (
             attempt_id, scope_key, attempt_number, near_tx_hash,
             near_access_key_nonce, near_public_key, near_finality,
-            receipt_summary, outcome, created_at_ms, updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, 'signed_local', ?, ?)`,
+            receipt_summary, outcome, payload_hash, unsigned_tx,
+            created_at_ms, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, 'signed_local', ?, ?, ?, ?)`,
         )
         .run(
           attemptId,
@@ -1181,6 +1259,8 @@ export class SqlitePaymentIntentStore implements PaymentIntentStore {
           params.nearTxHash,
           params.nearAccessKeyNonce,
           params.nearPublicKey,
+          payloadHash,
+          unsignedTx,
           now,
           now,
         );
@@ -1308,7 +1388,7 @@ export class SqlitePaymentIntentStore implements PaymentIntentStore {
   markFinalizedSigned(params: {
     scopeKey: string;
     expectedVersion: number;
-    ownerToken?: string;
+    ownerToken: string;
     contractDecision: ContractDecision;
     contractStatus: ContractSigningState | null;
     nearFinality: NearFinalityState;
@@ -1325,7 +1405,7 @@ export class SqlitePaymentIntentStore implements PaymentIntentStore {
     return this.withImmediateTx(() => {
       const existing = this.selectByScopeKey(params.scopeKey);
       if (!existing) throw new Error('payment intent not found');
-      if (params.ownerToken !== undefined && existing.ownerToken !== params.ownerToken) {
+      if (!params.ownerToken || existing.ownerToken !== params.ownerToken) {
         throw new Error('stale owner token rejected in markFinalizedSigned');
       }
       assertValidIntentTransition(existing.state, 'FinalizedSigned');

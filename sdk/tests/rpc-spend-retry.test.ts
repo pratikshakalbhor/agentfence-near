@@ -11,6 +11,7 @@ import {
   AgentFence,
   SqlitePaymentIntentStore,
   buildIntentParamsHash,
+  buildUnsignedEvmTx,
   makeNearKeyScope,
   type SpendContractArgs,
 } from '../src/index.js';
@@ -135,6 +136,8 @@ function prepareIntentCtx(intentId: string, clientRequestId: string) {
       amountWei: SPEND_ARGS.amount,
       chainId: 11155111,
     }),
+    payloadHash: buildUnsignedEvmTx(SPEND_ARGS).payloadHash,
+    unsignedTx: buildUnsignedEvmTx(SPEND_ARGS).unsignedTx,
   };
 }
 
@@ -169,6 +172,13 @@ describe('Phase 3B.1 zero-retry submission transport', () => {
     expect(submitCount).toBe(1);
     expect(midFlightState).toBe('Submitting');
     expect(midFlightHash).toMatch(/^[1-9A-HJ-NP-Za-km-z]{32,64}$/);
+    // D3.1.2: local payload evidence persisted BEFORE submission.
+    const rec2 = store.getByScope('testnet', 'contract.testnet', 'agent.testnet', 'inv:preflight')!;
+    const atts = store.getAttempts(rec2.scopeKey);
+    expect(atts[0]?.payloadHash).toBe(buildUnsignedEvmTx(SPEND_ARGS).payloadHash);
+    expect(atts[0]?.unsignedTx?.toLowerCase()).toBe(
+      buildUnsignedEvmTx(SPEND_ARGS).unsignedTx.toLowerCase(),
+    );
   });
 
   it.each([301, 302, 303, 307, 308])(
@@ -416,17 +426,38 @@ describe('Phase 3B.1 zero-retry submission transport', () => {
   it('reconciles tx-accepted-but-response-lost to FinalizedSigned ONLY when contract is Signed', async () => {
     let submitCount = 0;
     const ctx = prepareIntentCtx('inv:lost-resp', 'req-lost-resp');
+    const localTx = buildUnsignedEvmTx(SPEND_ARGS);
+    const allowedValue = Buffer.from(
+      JSON.stringify({
+        decision: 'Allowed',
+        reason: null,
+        payload_hash: localTx.payloadHash,
+        unsigned_tx: localTx.unsignedTx.slice(2),
+      }),
+    ).toString('base64');
     const readFetch = makeReadFetch({
-      requestRecord: { id: 1, client_request_id: 'req-lost-resp', status: 'Signed' },
+      requestRecord: {
+        id: 1,
+        client_request_id: 'req-lost-resp',
+        agent_id: 'agent.testnet',
+        destination: SPEND_ARGS.destination,
+        amount: SPEND_ARGS.amount,
+        max_fee: (BigInt(SPEND_ARGS.max_fee_per_gas) * 21000n).toString(),
+        reserved: (BigInt(SPEND_ARGS.amount) + BigInt(SPEND_ARGS.max_fee_per_gas) * 21000n).toString(),
+        evm_nonce: SPEND_ARGS.nonce,
+        status: 'Signed',
+        payload_hash: localTx.payloadHash,
+        unsigned_tx: localTx.unsignedTx.slice(2),
+      },
       txStatusByUrl: {
         'https://rpc1.test': async () =>
           new Response(
-            JSON.stringify({ jsonrpc: '2.0', id: '1', result: { status: { SuccessValue: '' } } }),
+            JSON.stringify({ jsonrpc: '2.0', id: '1', result: { status: { SuccessValue: allowedValue } } }),
             { status: 200 },
           ),
         'https://rpc2.test': async () =>
           new Response(
-            JSON.stringify({ jsonrpc: '2.0', id: '1', result: { status: { SuccessValue: '' } } }),
+            JSON.stringify({ jsonrpc: '2.0', id: '1', result: { status: { SuccessValue: allowedValue } } }),
             { status: 200 },
           ),
       },
@@ -449,6 +480,85 @@ describe('Phase 3B.1 zero-retry submission transport', () => {
     expect(rec.contractDecision).toBe('Allowed');
     expect(rec.contractStatus).toBe('Signed');
     expect(rec.rpcDisagreement).toBe(false);
+    expect(submitCount).toBe(1);
+  });
+
+  it('D3.1.1: Signed record with mismatched immutable parameters stays Ambiguous', async () => {
+    const ctx = prepareIntentCtx('inv:lost-mismatch', 'req-lost-mismatch');
+    const localTx = buildUnsignedEvmTx(SPEND_ARGS);
+    const allowedValue = Buffer.from(
+      JSON.stringify({
+        decision: 'Allowed',
+        reason: null,
+        payload_hash: localTx.payloadHash,
+        unsigned_tx: localTx.unsignedTx.slice(2),
+      }),
+    ).toString('base64');
+    const readFetch = makeReadFetch({
+      requestRecord: {
+        id: 1,
+        client_request_id: 'req-lost-mismatch',
+        agent_id: 'agent.testnet',
+        destination: SPEND_ARGS.destination,
+        amount: '999',
+        max_fee: (BigInt(SPEND_ARGS.max_fee_per_gas) * 21000n).toString(),
+        reserved: (999n + BigInt(SPEND_ARGS.max_fee_per_gas) * 21000n).toString(),
+        evm_nonce: SPEND_ARGS.nonce,
+        status: 'Signed',
+        payload_hash: localTx.payloadHash,
+        unsigned_tx: localTx.unsignedTx.slice(2),
+      },
+      txStatusByUrl: {
+        'https://rpc1.test': async () =>
+          new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: { status: { SuccessValue: allowedValue } } }), { status: 200 }),
+        'https://rpc2.test': async () =>
+          new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: { status: { SuccessValue: allowedValue } } }), { status: 200 }),
+      },
+    });
+    let submitCount = 0;
+    const client = makeFence(
+      async () => { submitCount += 1; throw new Error('socket hang up'); },
+      readFetch as typeof fetch,
+    );
+    await expect(
+      (client as any).requestSpendRpc({ ...SPEND_ARGS, client_request_id: 'req-lost-mismatch' }, ctx),
+    ).rejects.toMatchObject({ code: 'NETWORK' });
+    expect(submitCount).toBe(1);
+    const rec = await client.reconcileIntent('inv:lost-mismatch');
+    expect(rec.state).toBe('Ambiguous');
+    expect(submitCount).toBe(1);
+  });
+
+  it('D3.1.1: Signed record with unknown tx finality stays Ambiguous', async () => {
+    const ctx = prepareIntentCtx('inv:lost-unknown', 'req-lost-unknown');
+    const localTx = buildUnsignedEvmTx(SPEND_ARGS);
+    const readFetch = makeReadFetch({
+      requestRecord: {
+        id: 1,
+        client_request_id: 'req-lost-unknown',
+        agent_id: 'agent.testnet',
+        destination: SPEND_ARGS.destination,
+        amount: SPEND_ARGS.amount,
+        max_fee: (BigInt(SPEND_ARGS.max_fee_per_gas) * 21000n).toString(),
+        reserved: (BigInt(SPEND_ARGS.amount) + BigInt(SPEND_ARGS.max_fee_per_gas) * 21000n).toString(),
+        evm_nonce: SPEND_ARGS.nonce,
+        status: 'Signed',
+        payload_hash: localTx.payloadHash,
+        unsigned_tx: localTx.unsignedTx.slice(2),
+      },
+      // No tx_status handlers: default {} result => no observed finality.
+    });
+    let submitCount = 0;
+    const client = makeFence(
+      async () => { submitCount += 1; throw new Error('socket hang up'); },
+      readFetch as typeof fetch,
+    );
+    await expect(
+      (client as any).requestSpendRpc({ ...SPEND_ARGS, client_request_id: 'req-lost-unknown' }, ctx),
+    ).rejects.toMatchObject({ code: 'NETWORK' });
+    expect(submitCount).toBe(1);
+    const rec = await client.reconcileIntent('inv:lost-unknown');
+    expect(rec.state).toBe('Ambiguous');
     expect(submitCount).toBe(1);
   });
 
@@ -615,5 +725,135 @@ describe('Phase 3B.1 zero-retry submission transport', () => {
     const rec = await client.reconcileIntent('inv:missing');
     expect(rec.state).toBe('Ambiguous');
     expect(rec.summary).toContain('missing record alone never proves failure');
+  });
+
+  it('D3.1.2: legacy attempt without local payload evidence cannot finalize even when RPC+contract agree', async () => {
+    const localTx = buildUnsignedEvmTx(SPEND_ARGS);
+    const { record } = store.createOrLoadPrepared({
+      network: 'testnet',
+      contractAccount: 'contract.testnet',
+      agentAccount: 'agent.testnet',
+      intentId: 'inv:legacy-ev',
+      clientRequestId: 'req-legacy-ev',
+      destination: SPEND_ARGS.destination,
+      amountWei: SPEND_ARGS.amount,
+      chainId: 11155111,
+    });
+    const acq = store.acquireExecutionLock({
+      scopeKey: record.scopeKey,
+      expectedVersion: record.version,
+      lockScopes: [TEST_EVM_SENDER_SCOPE, TEST_NEAR_KEY_SCOPE],
+      evmSenderScope: TEST_EVM_SENDER_SCOPE,
+      nearKeyScope: TEST_NEAR_KEY_SCOPE,
+    });
+    const signed = store.markSignedLocal({
+      scopeKey: record.scopeKey,
+      expectedVersion: acq.record.version,
+      ownerToken: acq.ownerToken,
+      evmNonce: SPEND_ARGS.nonce,
+      maxFeePerGas: SPEND_ARGS.max_fee_per_gas,
+      maxPriorityFeePerGas: SPEND_ARGS.max_priority_fee_per_gas,
+      gasLimit: SPEND_ARGS.gas_limit,
+      paramsHash: buildIntentParamsHash({
+        destination: SPEND_ARGS.destination,
+        amountWei: SPEND_ARGS.amount,
+        chainId: 11155111,
+      }),
+      // legacy: no payloadHash/unsignedTx
+      nearPublicKey: TEST_FCK_PUBLIC_KEY,
+      nearAccessKeyNonce: '42',
+      nearTxHash: 'tx-legacy-ev',
+      nearKeyScope: TEST_NEAR_KEY_SCOPE,
+    });
+    store.markSubmitting({
+      scopeKey: record.scopeKey,
+      expectedVersion: signed.record.version,
+      ownerToken: acq.ownerToken,
+      attemptId: signed.attempt.attemptId,
+    });
+    const allowedValue = Buffer.from(
+      JSON.stringify({
+        decision: 'Allowed',
+        reason: null,
+        payload_hash: localTx.payloadHash,
+        unsigned_tx: localTx.unsignedTx.slice(2),
+      }),
+    ).toString('base64');
+    const readFetch = makeReadFetch({
+      requestRecord: {
+        id: 1,
+        client_request_id: 'req-legacy-ev',
+        agent_id: 'agent.testnet',
+        destination: SPEND_ARGS.destination,
+        amount: SPEND_ARGS.amount,
+        max_fee: (BigInt(SPEND_ARGS.max_fee_per_gas) * 21000n).toString(),
+        reserved: (BigInt(SPEND_ARGS.amount) + BigInt(SPEND_ARGS.max_fee_per_gas) * 21000n).toString(),
+        evm_nonce: SPEND_ARGS.nonce,
+        status: 'Signed',
+        payload_hash: localTx.payloadHash,
+        unsigned_tx: localTx.unsignedTx.slice(2),
+      },
+      txStatusByUrl: {
+        'https://rpc1.test': async () =>
+          new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: { status: { SuccessValue: allowedValue } } }), { status: 200 }),
+        'https://rpc2.test': async () =>
+          new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: { status: { SuccessValue: allowedValue } } }), { status: 200 }),
+      },
+    });
+    let submitCount = 0;
+    const client = makeFence(
+      async () => { submitCount += 1; throw new Error('must not submit'); },
+      readFetch as typeof fetch,
+    );
+    const rec = await client.reconcileIntent('inv:legacy-ev');
+    expect(rec.state).toBe('Ambiguous');
+    expect(submitCount).toBe(0);
+  });
+
+  it('D3.1.2: mismatched persisted local evidence cannot finalize despite matching RPC+contract', async () => {
+    const ctx = prepareIntentCtx('inv:ev-mismatch', 'req-ev-mismatch');
+    const badCtx = { ...ctx, payloadHash: 'ff'.repeat(32), unsignedTx: '0x02ffff' };
+    const localTx = buildUnsignedEvmTx(SPEND_ARGS);
+    const allowedValue = Buffer.from(
+      JSON.stringify({
+        decision: 'Allowed',
+        reason: null,
+        payload_hash: localTx.payloadHash,
+        unsigned_tx: localTx.unsignedTx.slice(2),
+      }),
+    ).toString('base64');
+    const readFetch = makeReadFetch({
+      requestRecord: {
+        id: 1,
+        client_request_id: 'req-ev-mismatch',
+        agent_id: 'agent.testnet',
+        destination: SPEND_ARGS.destination,
+        amount: SPEND_ARGS.amount,
+        max_fee: (BigInt(SPEND_ARGS.max_fee_per_gas) * 21000n).toString(),
+        reserved: (BigInt(SPEND_ARGS.amount) + BigInt(SPEND_ARGS.max_fee_per_gas) * 21000n).toString(),
+        evm_nonce: SPEND_ARGS.nonce,
+        status: 'Signed',
+        payload_hash: localTx.payloadHash,
+        unsigned_tx: localTx.unsignedTx.slice(2),
+      },
+      txStatusByUrl: {
+        'https://rpc1.test': async () =>
+          new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: { status: { SuccessValue: allowedValue } } }), { status: 200 }),
+        'https://rpc2.test': async () =>
+          new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: { status: { SuccessValue: allowedValue } } }), { status: 200 }),
+      },
+    });
+    let submitCount = 0;
+    const client = makeFence(
+      async () => { submitCount += 1; throw new Error('socket hang up'); },
+      readFetch as typeof fetch,
+    );
+    await expect(
+      (client as any).requestSpendRpc({ ...SPEND_ARGS, client_request_id: 'req-ev-mismatch' }, badCtx),
+    ).rejects.toMatchObject({ code: 'NETWORK' });
+    expect(submitCount).toBe(1);
+    const rec = await client.reconcileIntent('inv:ev-mismatch');
+    expect(rec.state).toBe('Ambiguous');
+    expect(submitCount).toBe(1);
   });
 });

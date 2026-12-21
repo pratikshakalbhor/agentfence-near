@@ -1,9 +1,13 @@
 // Offline unit tests: all network seams are replaced with mocks.
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Account, KeyPair, baseEncode } from 'near-api-js';
 import {
   AgentFence,
   AgentFenceError,
+  SqlitePaymentIntentStore,
   buildUnsignedEvmTx,
   formatBroadcastObservation,
   normalizeDestination,
@@ -52,12 +56,17 @@ afterEach(() => {
 const DERIVED = '0x44c8f698d9C2711925Af1Df0b9BB3d4b62E8ea57' as const;
 const OTHER = '0x1111111111111111111111111111111111111111' as const;
 
+function tempIntentDbPath(): string {
+  return join(mkdtempSync(join(tmpdir(), 'agentfence-client-')), 'intents.sqlite');
+}
+
 function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
   const client = new AgentFence({
     network: 'testnet',
     contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
     agentAccount: 'agentfence-agent-9a9635f2.testnet',
     agentKey: 'ed25519:dummy',
+    intentStore: new SqlitePaymentIntentStore(tempIntentDbPath()),
   });
   const deps = (client as unknown as { deps: Record<string, unknown> }).deps;
   Object.assign(deps, overrides);
@@ -146,11 +155,13 @@ describe('AgentFence.pay', () => {
       to: OTHER,
       amountWei: 50n,
       clientRequestId: 'test-req-0',
+      intentId: 'test-intent-0',
     });
     expect(result).toEqual({
       decision: 'Blocked',
       reason: 'destination not allowlisted',
       clientRequestId: 'test-req-0',
+      intentId: 'test-intent-0',
     });
   });
 
@@ -161,7 +172,7 @@ describe('AgentFence.pay', () => {
       recoverSigner: async () => OTHER,
     });
     await expect(
-      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0' }),
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0', intentId: 'test-intent-0' }),
     ).rejects.toMatchObject({ code: 'SIGNER_MISMATCH' });
   });
 
@@ -177,7 +188,7 @@ describe('AgentFence.pay', () => {
       nearRequestSpend: nearRequest,
     });
     await expect(
-      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0' }),
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0', intentId: 'test-intent-0' }),
     ).rejects.toMatchObject({ code: 'FEE_CAP' });
     expect(nearRequest).not.toHaveBeenCalled();
   });
@@ -192,6 +203,7 @@ describe('AgentFence.pay', () => {
       to: OTHER,
       amountWei: 50n,
       clientRequestId: 'test-req-0',
+      intentId: 'test-intent-0',
       broadcast: true,
     });
     expect(result.decision).toBe('Allowed');
@@ -220,6 +232,7 @@ describe('AgentFence.pay', () => {
       to: OTHER,
       amountWei: 50n,
       clientRequestId: 'test-req-0',
+      intentId: 'test-intent-0',
       broadcast: true,
     });
     expect(result.receiptStatus).toBe('reverted');
@@ -234,7 +247,7 @@ describe('AgentFence.pay', () => {
       nearRequestSpend: async () => allowedResult({ payload_hash: fakeHash }),
     });
     await expect(
-      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0' }),
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0', intentId: 'test-intent-0' }),
     ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
   });
 
@@ -244,7 +257,7 @@ describe('AgentFence.pay', () => {
       nearRequestSpend: async () => allowedResult({ unsigned_tx: '02deadbeef' }),
     });
     await expect(
-      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0' }),
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0', intentId: 'test-intent-0' }),
     ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
   });
 
@@ -255,7 +268,7 @@ describe('AgentFence.pay', () => {
       nearRequestSpend,
       recoverSigner: async () => DERIVED,
     });
-    await client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'inv-1042' });
+    await client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'inv-1042', intentId: 'test-intent-0' });
     expect(nearRequestSpend).toHaveBeenCalledWith(
       expect.objectContaining({ client_request_id: 'inv-1042' }),
     );
@@ -559,7 +572,7 @@ describe('AgentFence.pay', () => {
       });
 
       await expect(
-        client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0' }),
+        client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'test-req-0', intentId: 'test-intent-0' }),
       ).rejects.toMatchObject({
         code: 'NETWORK',
         message: expect.stringContaining(`retry_safety=${expectedAction}`),
@@ -592,7 +605,7 @@ describe('AgentFence.pay', () => {
     });
 
     await expect(
-      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'stable-id-99' }),
+      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'stable-id-99', intentId: 'stable-intent-99' }),
     ).rejects.toMatchObject({
       code: 'NETWORK',
       message: expect.stringContaining('retry_safety=stop_ambiguous'),
@@ -601,13 +614,13 @@ describe('AgentFence.pay', () => {
     expect(seenIds).toEqual(['stable-id-99', 'stable-id-99']);
   });
 
-  it('pay() preserves identical clientRequestId, nonce, and parameters on explicit manual retry when no record exists', async () => {
+  it('unresolved intent cannot be retried in the same DB, including after reopen', async () => {
     const capturedArgs: Array<Record<string, unknown>> = [];
     const nearRequestSpend = vi
       .fn()
       .mockRejectedValueOnce(new AgentFenceError('NETWORK', 'confirmed failed'))
       .mockResolvedValueOnce(allowedResult());
-    const { client } = makeClient({
+    const retryDeps = {
       ...evmDeps,
       recoverSigner: async () => DERIVED,
       nearCallView: async (method: string) => {
@@ -618,25 +631,61 @@ describe('AgentFence.pay', () => {
         capturedArgs.push({ ...args });
         return nearRequestSpend();
       },
-    });
+    };
+    const dbPath = tempIntentDbPath();
+    const makeRestartClient = () => {
+      const client = new AgentFence({
+        network: 'testnet',
+        contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
+        agentAccount: 'agentfence-agent-9a9635f2.testnet',
+        agentKey: 'ed25519:dummy',
+        intentStore: new SqlitePaymentIntentStore(dbPath),
+      });
+      Object.assign(
+        (client as unknown as { deps: Record<string, unknown> }).deps,
+        retryDeps,
+      );
+      return client;
+    };
+    const client = makeRestartClient();
 
     // First attempt fails ambiguously -> stop_unknown (no auto-retry)
     await expect(
-      client.pay({ to: OTHER, amountWei: 50n, clientRequestId: 'manual-retry-1' }),
+      client.pay({
+        to: OTHER,
+        amountWei: 50n,
+        clientRequestId: 'manual-retry-1',
+        intentId: 'manual-retry-intent',
+      }),
     ).rejects.toMatchObject({
       message: expect.stringContaining('retry_safety=stop_unknown'),
     });
     expect(capturedArgs).toHaveLength(1);
 
-    // Explicit manual retry with the SAME clientRequestId after operator verifies failure
-    const second = await client.pay({
-      to: OTHER,
-      amountWei: 50n,
-      clientRequestId: 'manual-retry-1',
-    });
-    expect(second.decision).toBe('Allowed');
-    expect(capturedArgs).toHaveLength(2);
-    expect(capturedArgs[1]).toEqual(capturedArgs[0]);
+    // Same DB: the unresolved intent/lock blocks any retry signing/submission.
+    await expect(
+      client.pay({
+        to: OTHER,
+        amountWei: 50n,
+        clientRequestId: 'manual-retry-1',
+        intentId: 'manual-retry-intent',
+      }),
+    ).rejects.toMatchObject({ code: 'NETWORK' });
+    expect(capturedArgs).toHaveLength(1);
+
+    // Restart/reopen of the SAME file-backed DB must not bypass the block.
+    client.closeIntentStore();
+    const restarted = makeRestartClient();
+    await expect(
+      restarted.pay({
+        to: OTHER,
+        amountWei: 50n,
+        clientRequestId: 'manual-retry-1',
+        intentId: 'manual-retry-intent',
+      }),
+    ).rejects.toMatchObject({ code: 'NETWORK' });
+    expect(capturedArgs).toHaveLength(1);
+    restarted.closeIntentStore();
   });
 
   it('genuine block: does not broadcast', async () => {
@@ -660,6 +709,7 @@ describe('AgentFence.pay', () => {
       to: OTHER,
       amountWei: 50n,
       clientRequestId: 'test-req-0',
+      intentId: 'test-intent-0',
       broadcast: true,
     });
     expect(result.decision).toBe('Blocked');
@@ -985,6 +1035,7 @@ describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
           to: OTHER,
           amountWei: 50n,
           clientRequestId: 'def-missing-sig',
+          intentId: 'defense-intent',
           broadcast: true,
         }),
       ).rejects.toMatchObject({ code: 'SIGNATURE_MISSING' });
@@ -1000,6 +1051,7 @@ describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
           to: OTHER,
           amountWei: 50n,
           clientRequestId: 'def-missing-unsigned-tx',
+          intentId: 'defense-intent',
           broadcast: true,
         }),
       ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
@@ -1015,6 +1067,7 @@ describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
           to: OTHER,
           amountWei: 50n,
           clientRequestId: 'def-missing-payload-hash',
+          intentId: 'defense-intent',
           broadcast: true,
         }),
       ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
@@ -1030,6 +1083,7 @@ describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
           to: OTHER,
           amountWei: 50n,
           clientRequestId: 'def-tampered-unsigned-tx',
+          intentId: 'defense-intent',
           broadcast: true,
         }),
       ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
@@ -1055,6 +1109,7 @@ describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
           to: OTHER,
           amountWei: 50n,
           clientRequestId: 'def-tampered-payload-hash',
+          intentId: 'defense-intent',
           broadcast: true,
         }),
       ).rejects.toMatchObject({ code: 'PAYLOAD_MISMATCH' });
@@ -1073,6 +1128,7 @@ describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
           to: OTHER,
           amountWei: 50n,
           clientRequestId: 'def-signer-mismatch',
+          intentId: 'defense-intent',
           broadcast: true,
         }),
       ).rejects.toMatchObject({ code: 'SIGNER_MISMATCH' });
@@ -1094,6 +1150,7 @@ describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
         to: OTHER,
         amountWei: 50n,
         clientRequestId: 'def-fully-valid',
+        intentId: 'defense-intent',
         broadcast: true,
       });
       expect(result.decision).toBe('Allowed');
@@ -1101,5 +1158,315 @@ describe('SDK defensive signature verification (Phase 3D.2-A)', () => {
       expect(broadcastSepolia).toHaveBeenCalledTimes(1);
       expect(result.txHash).toBeDefined();
     });
+  });
+});
+
+describe('D3.1 mandatory durable execution for pay()', () => {
+  function assertNoPaymentSideEffects(mocks: {
+    deriveEvmAddress: ReturnType<typeof vi.fn>;
+    getNonceAndFees: ReturnType<typeof vi.fn>;
+    nearRequestSpend: ReturnType<typeof vi.fn>;
+    broadcastSepolia: ReturnType<typeof vi.fn>;
+  }) {
+    expect(mocks.deriveEvmAddress).not.toHaveBeenCalled();
+    expect(mocks.getNonceAndFees).not.toHaveBeenCalled();
+    expect(mocks.nearRequestSpend).not.toHaveBeenCalled();
+    expect(mocks.broadcastSepolia).not.toHaveBeenCalled();
+  }
+
+  function paymentMocks() {
+    return {
+      deriveEvmAddress: vi.fn(async () => ({
+        address: DERIVED,
+        path: 'evm-sepolia-agentfence-agent-9a9635f2.testnet',
+        publicKey: '04abc',
+      })),
+      getNonceAndFees: vi.fn(async () => ({
+        nonce: 0,
+        max_fee_per_gas: 1_000_000_000n,
+        max_priority_fee_per_gas: 100_000_000n,
+      })),
+      nearRequestSpend: vi.fn(async () => allowedResult()),
+      broadcastSepolia: vi.fn(async () => ({
+        hash: '0xhashhashhashhashhashhashhashhashhashhashhashhashhashhashhashhash' as `0x${string}`,
+        status: 'success',
+        blockNumber: 1n,
+      })),
+    };
+  }
+
+  it('fails closed with no signing or submission when intent storage is missing', async () => {
+    const mocks = paymentMocks();
+    const client = new AgentFence({
+      network: 'testnet',
+      contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
+      agentAccount: 'agentfence-agent-9a9635f2.testnet',
+      agentKey: 'ed25519:dummy',
+    });
+    Object.assign(
+      (client as unknown as { deps: Record<string, unknown> }).deps,
+      mocks,
+    );
+
+    await expect(
+      client.pay({
+        to: OTHER,
+        amountWei: 50n,
+        clientRequestId: 'd31-no-store',
+        intentId: 'd31-intent',
+        broadcast: true,
+      }),
+    ).rejects.toMatchObject({
+      code: 'CONFIG',
+      message: expect.stringContaining('durable payment-intent store is required'),
+    });
+    assertNoPaymentSideEffects(mocks);
+  });
+
+  it('fails closed with no signing or submission when intentId is missing', async () => {
+    const mocks = paymentMocks();
+    const { client } = makeClient(mocks);
+
+    await expect(
+      client.pay({
+        to: OTHER,
+        amountWei: 50n,
+        clientRequestId: 'd31-no-intent',
+        broadcast: true,
+      } as never),
+    ).rejects.toMatchObject({
+      code: 'CONFIG',
+      message: expect.stringContaining('intentId is required'),
+    });
+    assertNoPaymentSideEffects(mocks);
+  });
+
+  it('fails closed on invalid durable configuration', () => {
+    expect(
+      () =>
+        new AgentFence({
+          network: 'testnet',
+          contractAccount: 'contract.testnet',
+          agentAccount: 'agent.testnet',
+          agentKey: 'ed25519:dummy',
+          intentStore: {} as never,
+        }),
+    ).toThrowError(
+      expect.objectContaining({
+        code: 'CONFIG',
+        message: expect.stringContaining('complete PaymentIntentStore interface'),
+      }),
+    );
+
+    expect(
+      () =>
+        new AgentFence({
+          network: 'testnet',
+          contractAccount: 'contract.testnet',
+          agentAccount: 'agent.testnet',
+          agentKey: 'ed25519:dummy',
+          intentDbPath: '   ',
+        }),
+    ).toThrowError(
+      expect.objectContaining({
+        code: 'CONFIG',
+        message: expect.stringContaining('non-empty persistent filesystem path'),
+      }),
+    );
+
+    expect(() => new SqlitePaymentIntentStore(':memory:')).toThrowError(/in-memory|URI/);
+    expect(
+      () =>
+        new AgentFence({
+          network: 'testnet',
+          contractAccount: 'contract.testnet',
+          agentAccount: 'agent.testnet',
+          agentKey: 'ed25519:dummy',
+          intentDbPath: ':memory:',
+        }),
+    ).toThrowError(
+      expect.objectContaining({
+        code: 'CONFIG',
+        message: expect.stringContaining('SQLite URI and in-memory database paths are not supported'),
+      }),
+    );
+  });
+
+  it('rejects non-persistent custom stores and closed stores before signing', async () => {
+    const mocks = paymentMocks();
+    const requiredMethods = [
+      'createOrLoadPrepared', 'getByScope', 'getByClientRequestId', 'getAttempts',
+      'getExecutionLocks', 'assertLocksHeld', 'acquireExecutionLock', 'attachLockScope',
+      'releaseExecutionLocks', 'markLocksAmbiguous', 'allocateNearKeyNonce',
+      'markSignedLocal', 'markSubmitting', 'markAmbiguous', 'markFinalizedSigned',
+      'markFinalizedBlocked', 'markFinalizedFailure', 'reconcileUpdate',
+      'authorizeManualRetry', 'recoverInterruptedSubmission', 'getPermissionReport', 'close',
+    ] as const;
+    const customStore = Object.fromEntries(
+      requiredMethods.map((method) => [method, vi.fn()]),
+    ) as never;
+    const customClient = new AgentFence({
+      network: 'testnet',
+      contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
+      agentAccount: 'agentfence-agent-9a9635f2.testnet',
+      agentKey: 'ed25519:dummy',
+      intentStore: customStore,
+    });
+    Object.assign(
+      (customClient as unknown as { deps: Record<string, unknown> }).deps,
+      mocks,
+    );
+    await expect(
+      customClient.pay({
+        to: OTHER,
+        amountWei: 50n,
+        clientRequestId: 'd31-custom-store',
+        intentId: 'd31-intent',
+        broadcast: true,
+      }),
+    ).rejects.toMatchObject({
+      code: 'CONFIG',
+      message: expect.stringContaining('built-in persistent SQLite intent store'),
+    });
+    assertNoPaymentSideEffects(mocks);
+
+    const closedStore = new SqlitePaymentIntentStore(tempIntentDbPath());
+    closedStore.close();
+    const closedClient = new AgentFence({
+      network: 'testnet',
+      contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
+      agentAccount: 'agentfence-agent-9a9635f2.testnet',
+      agentKey: 'ed25519:dummy',
+      intentStore: closedStore,
+    });
+    Object.assign(
+      (closedClient as unknown as { deps: Record<string, unknown> }).deps,
+      mocks,
+    );
+    await expect(
+      closedClient.pay({
+        to: OTHER,
+        amountWei: 50n,
+        clientRequestId: 'd31-closed-store',
+        intentId: 'd31-intent',
+        broadcast: true,
+      }),
+    ).rejects.toMatchObject({
+      code: 'CONFIG',
+      message: expect.stringContaining('closed or unavailable'),
+    });
+    assertNoPaymentSideEffects(mocks);
+  });
+
+  it('preflight Signed record with mismatched immutable parameters cannot finalize or sign', async () => {
+    const mocks = paymentMocks();
+    const store = new SqlitePaymentIntentStore(tempIntentDbPath());
+    const client = new AgentFence({
+      network: 'testnet',
+      contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
+      agentAccount: 'agentfence-agent-9a9635f2.testnet',
+      agentKey: 'ed25519:dummy',
+      intentStore: store,
+    });
+    const mismatchedRecord = {
+      id: 7,
+      client_request_id: 'd31-mismatch',
+      agent_id: 'agentfence-agent-9a9635f2.testnet',
+      destination: `evm:${OTHER}`,
+      amount: '999',
+      max_fee: '21000000000000',
+      reserved: '21000000000999',
+      evm_nonce: 0,
+      status: 'Signed',
+      broadcast_status: 'NotBroadcast',
+      observed_tx_hash: null,
+      observed_by: null,
+      observation_verified: false,
+      reason: null,
+      day_index: 3,
+      refunded: false,
+      mpc_deposit_encumbered: false,
+      audit_id: 7,
+      payload_hash: LOCAL_TX.payloadHash,
+      unsigned_tx: LOCAL_TX.unsignedTx.slice(2),
+      created_at: 0,
+      updated_at: 0,
+    };
+    Object.assign(
+      (client as unknown as { deps: Record<string, unknown> }).deps,
+      {
+        ...mocks,
+        nearCallView: async (method: string) => {
+          if (method === 'preview_payload') return LOCAL_TX.payloadHash;
+          if (method === 'get_request_by_client_id') return mismatchedRecord;
+          return null;
+        },
+      },
+    );
+
+    await expect(
+      client.pay({
+        to: OTHER,
+        amountWei: 50n,
+        clientRequestId: 'd31-mismatch',
+        intentId: 'd31-mismatch-intent',
+        broadcast: true,
+      }),
+    ).rejects.toMatchObject({ code: 'NETWORK' });
+    expect(mocks.nearRequestSpend).not.toHaveBeenCalled();
+    expect(mocks.broadcastSepolia).not.toHaveBeenCalled();
+    const rec = store.getByScope(
+      'testnet',
+      'agentfence-contract-evm-0b497ae1.testnet',
+      'agentfence-agent-9a9635f2.testnet',
+      'd31-mismatch-intent',
+    );
+    expect(rec?.state).toBe('Ambiguous');
+    store.close();
+  });
+
+  it('preserves read-only operations without an intent store', async () => {
+    const client = new AgentFence({
+      network: 'testnet',
+      contractAccount: 'agentfence-contract-evm-0b497ae1.testnet',
+      agentAccount: 'agentfence-agent-9a9635f2.testnet',
+      agentKey: 'ed25519:dummy',
+    });
+    const deps = (client as unknown as { deps: Record<string, unknown> }).deps;
+    deps.nearCallView = async (method: string) => {
+      if (method === 'get_policy') {
+        return { per_tx_limit: '100', daily_cap: '200', paused: false };
+      }
+      return null;
+    };
+
+    await expect(client.getPolicy()).resolves.toEqual({
+      per_tx_limit: '100',
+      daily_cap: '200',
+      paused: false,
+    });
+  });
+
+  it('retains correctly configured payment behavior', async () => {
+    const mocks = paymentMocks();
+    const { client } = makeClient({
+      ...mocks,
+      nearCallView: async (method: string) =>
+        method === 'preview_payload' ? LOCAL_TX.payloadHash : null,
+      recoverSigner: async () => DERIVED,
+    });
+
+    const result = await client.pay({
+      to: OTHER,
+      amountWei: 50n,
+      clientRequestId: 'd31-configured',
+      intentId: 'd31-intent',
+    });
+
+    expect(result.decision).toBe('Allowed');
+    expect(result.intentId).toBe('d31-intent');
+    expect(mocks.deriveEvmAddress).toHaveBeenCalledTimes(1);
+    expect(mocks.getNonceAndFees).toHaveBeenCalledTimes(1);
+    expect(mocks.nearRequestSpend).toHaveBeenCalledTimes(1);
   });
 });

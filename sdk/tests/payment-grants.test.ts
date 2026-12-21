@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   AgentFence,
+  SqlitePaymentIntentStore,
   loadPaymentGrantRegistryFile,
   parsePaymentGrantRegistry,
   validatePaymentGrant,
@@ -84,6 +85,9 @@ describe('F01 structured payment grants', () => {
       contractAccount: 'contract.testnet',
       agentAccount: 'agent.testnet',
       agentKey: 'ed25519:dummy',
+      intentStore: new SqlitePaymentIntentStore(
+        join(mkdtempSync(join(tmpdir(), 'agentfence-grants-')), 'intents.sqlite'),
+      ),
       grantRegistry: registry,
       requireGrant: true,
     });
@@ -153,6 +157,9 @@ describe('F01 structured payment grants', () => {
         contractAccount: 'contract.testnet',
         agentAccount: 'agent.testnet',
         agentKey: 'ed25519:dummy',
+        intentStore: new SqlitePaymentIntentStore(
+        join(mkdtempSync(join(tmpdir(), 'agentfence-grants-')), 'intents.sqlite'),
+      ),
         grantRegistryFile: regPath,
         requireGrant: true,
       });

@@ -14,6 +14,7 @@ import {
   U64_MAX,
   buildUnsignedEvmTx,
   buildIntentParamsHash,
+  makeIntentScopeKey,
 } from '../src/index.js';
 
 const DEST = 'evm:0x1111111111111111111111111111111111111111';
@@ -627,9 +628,148 @@ describe('SqlitePaymentIntentStore (Phase 3B.1)', () => {
         checkDb.exec("UPDATE payment_intents SET state = 'FinalizedSuccess' WHERE intent_id = 'legacy:failure'"),
       ).toThrowError(/CHECK constraint/);
       const ver = checkDb.prepare('PRAGMA user_version;').get() as { user_version: number };
-      expect(ver.user_version).toBe(2);
+      expect(ver.user_version).toBe(3);
+      const ev = checkDb
+        .prepare('SELECT payload_hash, unsigned_tx FROM payment_attempts LIMIT 1')
+        .get() as { payload_hash: unknown; unsigned_tx: unknown };
+      expect(ev.payload_hash).toBeNull();
+      expect(ev.unsigned_tx).toBeNull();
     } finally {
       checkDb.close();
+    }
+  });
+
+  it('D3.1.3: genuine V2 -> V3 migration preserves records, NULLs new evidence columns, backs up, and is idempotent on reopen', () => {
+    const fixturePath = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'phase3b-v2-schema.sql');
+    const v2Sql = readFileSync(fixturePath, 'utf8');
+    const v2Path = join(tmpDir, 'genuine-v2.sqlite');
+    const scope = (intentId: string) =>
+      makeIntentScopeKey('testnet', 'contract.testnet', 'agent.testnet', intentId);
+    const signedScope = scope('legacy2:signed');
+    const ambScope = scope('legacy2:ambiguous');
+    const prepScope = scope('legacy2:prepared');
+    const raw = new DatabaseSync(v2Path);
+    try {
+      raw.exec(v2Sql);
+      const ver = raw.prepare('PRAGMA user_version;').get() as { user_version: number };
+      expect(ver.user_version).toBe(2);
+      const cols = (raw.prepare('PRAGMA table_info(payment_attempts);').all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      expect(cols).not.toContain('payload_hash');
+      expect(cols).not.toContain('unsigned_tx');
+
+      const insIntent = raw.prepare(
+        `INSERT INTO payment_intents (
+           scope_key, network, contract_account, agent_account, intent_id, client_request_id,
+           destination, amount_wei, chain_id, evm_nonce, max_fee_per_gas, max_priority_fee_per_gas,
+           gas_limit, intent_params_hash, params_hash, state, version, owner_token,
+           near_public_key, near_access_key_nonce, near_tx_hash, contract_decision,
+           contract_status, near_finality, attempt_count, created_at_ms, updated_at_ms
+         ) VALUES (?, 'testnet', 'contract.testnet', 'agent.testnet', ?, ?, ?, '1000', 11155111,
+           0, '1000', '100', 21000, 'iph', 'ph', ?, ?, ?, 'pk-v2', '7', ?, ?, ?, ?, ?, 1000, 1000)`,
+      );
+      insIntent.run(signedScope, 'legacy2:signed', 'req-v2-signed', DEST, 'FinalizedSigned', 5, null, 'V2_TX_SIGNED', 'Allowed', 'Signed', 'succeeded', 1);
+      insIntent.run(ambScope, 'legacy2:ambiguous', 'req-v2-amb', DEST, 'Ambiguous', 3, 'tok-v2', 'V2_TX_AMBIG', 'Allowed', 'SigningAmbiguous', 'unknown', 1);
+      insIntent.run(prepScope, 'legacy2:prepared', 'req-v2-prep', DEST, 'Prepared', 0, 'tok-v2p', null, null, null, null, 0);
+
+      const insAttempt = raw.prepare(
+        `INSERT INTO payment_attempts (
+           attempt_id, scope_key, attempt_number, near_tx_hash, near_access_key_nonce,
+           near_public_key, near_finality, receipt_summary, outcome, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, 1, ?, '7', 'pk-v2', ?, NULL, ?, 1000, 1000)`,
+      );
+      insAttempt.run('att-v2-signed', signedScope, 'V2_TX_SIGNED', 'succeeded', 'tx_succeeded_allowed');
+      insAttempt.run('att-v2-amb', ambScope, 'V2_TX_AMBIG', 'unknown', 'ambiguous');
+
+      raw
+        .prepare('INSERT INTO execution_locks (lock_scope, scope_key, owner_token, state, acquired_at_ms) VALUES (?, ?, ?, ?, 1000)')
+        .run(EVM_LOCK, ambScope, 'tok-v2', 'ambiguous');
+      raw
+        .prepare('INSERT INTO near_key_nonces (key_scope, last_allocated_nonce, updated_at_ms) VALUES (?, ?, 1000)')
+        .run('testnet|agent.testnet|ed25519:VPUB', '41');
+    } finally {
+      raw.close();
+    }
+
+    const migrated = new SqlitePaymentIntentStore(v2Path);
+    try {
+      // V2 backup created, still at user_version 2.
+      const backups = readdirSync(tmpDir).filter((f) => f.startsWith('genuine-v2.sqlite.v2-backup'));
+      expect(backups).toHaveLength(1);
+      const bak = new DatabaseSync(join(tmpDir, backups[0]!));
+      try {
+        const bakVer = bak.prepare('PRAGMA user_version;').get() as { user_version: number };
+        expect(bakVer.user_version).toBe(2);
+      } finally {
+        bak.close();
+      }
+
+      // Terminal + unresolved states and versions preserved verbatim.
+      const signed = migrated.getByScope('testnet', 'contract.testnet', 'agent.testnet', 'legacy2:signed')!;
+      expect(signed.state).toBe('FinalizedSigned');
+      expect(signed.version).toBe(5);
+      expect(signed.nearTxHash).toBe('V2_TX_SIGNED');
+      const signedAtts = migrated.getAttempts(signedScope);
+      expect(signedAtts).toHaveLength(1);
+      expect(signedAtts[0]?.outcome).toBe('tx_succeeded_allowed');
+      expect(signedAtts[0]?.payloadHash).toBeNull();
+      expect(signedAtts[0]?.unsignedTx).toBeNull();
+
+      const amb = migrated.getByScope('testnet', 'contract.testnet', 'agent.testnet', 'legacy2:ambiguous')!;
+      expect(amb.state).toBe('Ambiguous');
+      expect(amb.version).toBe(3);
+      const ambAtts = migrated.getAttempts(ambScope);
+      expect(ambAtts).toHaveLength(1);
+      expect(ambAtts[0]?.payloadHash).toBeNull();
+      expect(ambAtts[0]?.unsignedTx).toBeNull();
+
+      const prep = migrated.getByScope('testnet', 'contract.testnet', 'agent.testnet', 'legacy2:prepared')!;
+      expect(prep.state).toBe('Prepared');
+      expect(migrated.getAttempts(prepScope)).toHaveLength(0);
+
+      // Lock + nonce allocation history preserved.
+      const locks = migrated.getExecutionLocks(ambScope);
+      expect(locks).toHaveLength(1);
+      expect(locks[0]?.state).toBe('ambiguous');
+      expect(migrated.allocateNearKeyNonce('testnet', 'agent.testnet', 'ed25519:VPUB', 40n)).toBe(42n);
+    } finally {
+      migrated.close();
+    }
+
+    const checkDb = new DatabaseSync(v2Path);
+    try {
+      const ver = checkDb.prepare('PRAGMA user_version;').get() as { user_version: number };
+      expect(ver.user_version).toBe(3);
+      const integrity = checkDb.prepare('PRAGMA integrity_check;').get() as Record<string, unknown>;
+      expect(Object.values(integrity)).toContain('ok');
+      const cols = (checkDb.prepare('PRAGMA table_info(payment_attempts);').all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      expect(cols).toContain('payload_hash');
+      expect(cols).toContain('unsigned_tx');
+      const counts = checkDb
+        .prepare(
+          `SELECT (SELECT COUNT(*) FROM payment_intents) AS intents,
+                  (SELECT COUNT(*) FROM payment_attempts) AS attempts,
+                  (SELECT COUNT(*) FROM execution_locks) AS locks`,
+        )
+        .get() as { intents: number; attempts: number; locks: number };
+      expect(counts).toEqual({ intents: 3, attempts: 2, locks: 1 });
+    } finally {
+      checkDb.close();
+    }
+
+    // Reopening V3: no duplicate records, no second V2 backup.
+    const reopened = new SqlitePaymentIntentStore(v2Path);
+    try {
+      expect(reopened.getAttempts(signedScope)).toHaveLength(1);
+      expect(reopened.getAttempts(ambScope)).toHaveLength(1);
+      expect(
+        readdirSync(tmpDir).filter((f) => f.startsWith('genuine-v2.sqlite.v2-backup')),
+      ).toHaveLength(1);
+    } finally {
+      reopened.close();
     }
   });
 
@@ -739,6 +879,130 @@ describe('SqlitePaymentIntentStore (Phase 3B.1)', () => {
     }
     expect(errMsg.length).toBeGreaterThan(0);
     expect(errMsg).not.toContain('secret-user-path-corrupt.sqlite');
+  });
+
+  it('D3.1.2: rejects :memory:, SQLite URI-memory, empty and whitespace paths; valid file path persists across reopen', () => {
+    for (const p of [
+      ':memory:',
+      'file::memory:',
+      'file::memory:?cache=shared',
+      'file:memdb1?mode=memory&cache=shared',
+      '',
+      '   ',
+    ]) {
+      expect(() => new SqlitePaymentIntentStore(p), p).toThrow();
+    }
+    expect(
+      () =>
+        new AgentFence({
+          network: 'testnet',
+          contractAccount: 'contract.testnet',
+          agentAccount: 'agent.testnet',
+          intentDbPath: 'file::memory:?cache=shared',
+        }),
+    ).toThrowError(/URI|in-memory|persistent/);
+    const valid = join(tmpDir, 'valid-reopen.sqlite');
+    const s1 = new SqlitePaymentIntentStore(valid);
+    const rec = s1.createOrLoadPrepared({
+      network: 'testnet',
+      contractAccount: 'contract.testnet',
+      agentAccount: 'agent.testnet',
+      intentId: 'inv:persist',
+      clientRequestId: 'req-persist',
+      destination: DEST,
+      amountWei: '100',
+      chainId: 11155111,
+    }).record;
+    s1.close();
+    const s2 = new SqlitePaymentIntentStore(valid);
+    try {
+      expect(s2.getByScope('testnet', 'contract.testnet', 'agent.testnet', 'inv:persist')?.scopeKey).toBe(
+        rec.scopeKey,
+      );
+    } finally {
+      s2.close();
+    }
+  });
+
+  it('D3.1.2: payload evidence persisted at markSignedLocal, survives reopen, stale version cannot overwrite', () => {
+    const a = createIntent('inv:ev', 'req-ev').record;
+    const acq = store.acquireExecutionLock({
+      scopeKey: a.scopeKey,
+      expectedVersion: a.version,
+      lockScopes: [EVM_LOCK],
+    });
+    const payload = 'ab'.repeat(32);
+    const signed = store.markSignedLocal({
+      scopeKey: a.scopeKey,
+      expectedVersion: acq.record.version,
+      ownerToken: acq.ownerToken,
+      evmNonce: 0,
+      maxFeePerGas: '1000',
+      maxPriorityFeePerGas: '100',
+      gasLimit: 21000,
+      paramsHash: a.intentParamsHash,
+      payloadHash: payload,
+      unsignedTx: '0x02deadbeef',
+      nearPublicKey: 'pk',
+      nearAccessKeyNonce: '1',
+      nearTxHash: 'tx-ev',
+      nearKeyScope: 'nk',
+    });
+    expect(signed.attempt.payloadHash).toBe(payload);
+    expect(signed.attempt.unsignedTx).toBe('0x02deadbeef');
+    store.close();
+    const reopened = new SqlitePaymentIntentStore(dbPath);
+    try {
+      const atts = reopened.getAttempts(a.scopeKey);
+      expect(atts[0]?.payloadHash).toBe(payload);
+      expect(atts[0]?.unsignedTx).toBe('0x02deadbeef');
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('D3.1.2: invalid payload evidence rejected; stale-version markSignedLocal cannot overwrite evidence', () => {
+    const a = createIntent('inv:ev2', 'req-ev2').record;
+    const acq = store.acquireExecutionLock({
+      scopeKey: a.scopeKey,
+      expectedVersion: a.version,
+      lockScopes: [EVM_LOCK],
+    });
+    const base = {
+      scopeKey: a.scopeKey,
+      ownerToken: acq.ownerToken,
+      evmNonce: 0,
+      maxFeePerGas: '1000',
+      maxPriorityFeePerGas: '100',
+      gasLimit: 21000,
+      paramsHash: a.intentParamsHash,
+      nearPublicKey: 'pk',
+      nearAccessKeyNonce: '1',
+      nearTxHash: 'tx-ev2',
+      nearKeyScope: 'nk',
+    };
+    expect(() =>
+      store.markSignedLocal({ ...base, expectedVersion: acq.record.version, payloadHash: 'zz', unsignedTx: '0x02ff' }),
+    ).toThrow(/payloadHash/);
+    const okPayload = 'cd'.repeat(32);
+    const signed = store.markSignedLocal({
+      ...base,
+      expectedVersion: acq.record.version,
+      payloadHash: okPayload,
+      unsignedTx: '0x02aabb',
+    });
+    expect(signed.attempt.payloadHash).toBe(okPayload);
+    // Stale version (pre-sign version) cannot create/overwrite evidence.
+    expect(() =>
+      store.markSignedLocal({
+        ...base,
+        expectedVersion: acq.record.version,
+        payloadHash: 'ef'.repeat(32),
+        unsignedTx: '0x02ccdd',
+      }),
+    ).toThrow();
+    expect(store.getAttempts(a.scopeKey)).toHaveLength(1);
+    expect(store.getAttempts(a.scopeKey)[0]?.payloadHash).toBe(okPayload);
   });
 
   it('fails closed on closed database write failure', () => {

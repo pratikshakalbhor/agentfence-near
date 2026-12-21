@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import {
   SqlitePaymentIntentStore,
   validateIntentId,
+  validatePersistentSqlitePath,
   defaultIntentDbPath,
   makeIntentScopeKey,
   makeNearKeyScope,
@@ -44,6 +45,7 @@ import {
 export {
   SqlitePaymentIntentStore,
   validateIntentId,
+  validatePersistentSqlitePath,
   defaultIntentDbPath,
   makeIntentScopeKey,
   makeNearKeyScope,
@@ -661,8 +663,11 @@ export interface PayArgs {
   amountWei: bigint;
   broadcast?: boolean; // default false
   clientRequestId: string; // mandatory V2 idempotency key ([A-Za-z0-9._:-]{1,128})
-  /** Trusted business payment-intent ID (invoice/order/operator reference). */
-  intentId?: string;
+  /**
+   * Trusted business payment-intent ID (invoice/order/operator reference).
+   * Mandatory for `pay()`: durable intent execution is fail-closed without it.
+   */
+  intentId: string;
 }
 
 export interface PayResult {
@@ -690,9 +695,13 @@ export interface AgentFenceOptions {
   nearRpcUrls?: string[];
   /** Dedicated transaction-submission RPC URL (zero automatic retries). */
   submissionRpcUrl?: string;
-  /** Optional persistent payment-intent store (defaults to none unless intentDbPath provided). */
+  /**
+   * Persistent payment-intent store. Required for `pay()` (which can initiate
+   * signing/submission); read-only methods remain available without it.
+   * Defaults to none unless `intentDbPath` is provided.
+   */
   intentStore?: PaymentIntentStore;
-  /** Optional path to SQLite payment-intent DB outside the repo. */
+  /** Path to SQLite payment-intent DB outside the repo. Required (with intentStore unset) for `pay()`. */
   intentDbPath?: string;
   /** Structured host/operator-issued payment grant registry (F01). */
   grantRegistry?: PaymentGrantRegistry;
@@ -1051,6 +1060,53 @@ export class AgentFence {
       );
     }
     this.nearRpcLastGood = firstNearRpcUrl;
+    if (opts.intentDbPath !== undefined) {
+      try {
+        validatePersistentSqlitePath(opts.intentDbPath);
+      } catch (e) {
+        throw new AgentFenceError(
+          'CONFIG',
+          e instanceof Error ? e.message : 'intentDbPath must be a persistent filesystem path',
+        );
+      }
+    }
+    if (opts.intentStore !== undefined) {
+      const requiredIntentStoreMethods = [
+        'createOrLoadPrepared',
+        'getByScope',
+        'getByClientRequestId',
+        'getAttempts',
+        'getExecutionLocks',
+        'assertLocksHeld',
+        'acquireExecutionLock',
+        'attachLockScope',
+        'releaseExecutionLocks',
+        'markLocksAmbiguous',
+        'allocateNearKeyNonce',
+        'markSignedLocal',
+        'markSubmitting',
+        'markAmbiguous',
+        'markFinalizedSigned',
+        'markFinalizedBlocked',
+        'markFinalizedFailure',
+        'reconcileUpdate',
+        'authorizeManualRetry',
+        'recoverInterruptedSubmission',
+        'getPermissionReport',
+        'close',
+      ] as const;
+      const candidate = opts.intentStore as unknown as Record<string, unknown>;
+      if (
+        !candidate ||
+        typeof candidate !== 'object' ||
+        requiredIntentStoreMethods.some((method) => typeof candidate[method] !== 'function')
+      ) {
+        throw new AgentFenceError(
+          'CONFIG',
+          'intentStore must implement the complete PaymentIntentStore interface',
+        );
+      }
+    }
     this.submissionRpcUrl = opts.submissionRpcUrl ?? firstNearRpcUrl;
     this.evmRpcUrl = opts.evmRpcUrl ?? SEPOLIA_RPC_DEFAULT;
     // Secrets are loaded by the caller-provided key material; the key
@@ -1266,6 +1322,9 @@ export class AgentFence {
       expectedVersion: number;
       nearKeyScope?: string;
       evmSenderScope?: string;
+      /** Locally computed payload hash + unsigned tx (persisted pre-submission). */
+      payloadHash?: string;
+      unsignedTx?: string;
     },
   ): Promise<SpendContractResult> {
     this.lastRetainedNearTxHash = null;
@@ -1292,6 +1351,11 @@ export class AgentFence {
         ? [intentCtx.evmSenderScope, nearKeyScope]
         : [nearKeyScope];
       this.intentStore.assertLocksHeld(intentCtx.scopeKey, intentCtx.ownerToken, requiredScopes);
+      if (!intentCtx.payloadHash || !intentCtx.unsignedTx) {
+        throw spendAmbiguousOrUnsafeError(
+          new Error('local payload evidence missing; refusing submission without durable evidence'),
+        );
+      }
     }
 
     // 1. Read finalized block hash + access key nonce via read-only failover RPC.
@@ -1355,6 +1419,8 @@ export class AgentFence {
         maxPriorityFeePerGas: args.max_priority_fee_per_gas,
         gasLimit: args.gas_limit,
         paramsHash: intentCtx.paramsHash,
+        ...(intentCtx.payloadHash ? { payloadHash: intentCtx.payloadHash } : {}),
+        ...(intentCtx.unsignedTx ? { unsignedTx: intentCtx.unsignedTx } : {}),
         nearPublicKey: publicKey.toString(),
         nearAccessKeyNonce: nearAccessKeyNonce.toString(),
         nearTxHash,
@@ -1602,6 +1668,12 @@ export class AgentFence {
     if (!this.intentStore) {
       throw new AgentFenceError('CONFIG', 'intentStore is not configured on this AgentFence instance');
     }
+    if (!(this.intentStore instanceof SqlitePaymentIntentStore)) {
+      throw new AgentFenceError(
+        'CONFIG',
+        'reconcileIntent requires the built-in persistent SQLite intent store',
+      );
+    }
     const record = this.intentStore.getByScope(
       this.opts.network,
       this.opts.contractAccount,
@@ -1622,6 +1694,7 @@ export class AgentFence {
     const observedFinalities: NearFinalityState[] = [];
     let lastReceiptSummary: ReturnType<AgentFence['summarizeReceiptsOutcome']> | null = null;
     let decodedDecision: ContractDecision | null = record.contractDecision;
+    let decodedResult: Partial<SpendContractResult> | null = null;
 
     if (record.nearTxHash) {
       for (const url of this.nearRpcUrls) {
@@ -1653,6 +1726,7 @@ export class AgentFence {
                 const dec = JSON.parse(Buffer.from(st.SuccessValue, 'base64').toString('utf8')) as Partial<SpendContractResult>;
                 if (dec.decision === 'Allowed' || dec.decision === 'Blocked') {
                   decodedDecision = dec.decision;
+                  decodedResult = dec;
                 }
               } catch {
                 // Ignore unparseable SuccessValue; handled conservatively below.
@@ -1726,13 +1800,82 @@ export class AgentFence {
           summary: 'Conflicting evidence (decoded Blocked vs contract Signed); staying Ambiguous.',
         };
       }
+      // Finalization requires observed (not inferred) unanimous tx success,
+      // a decoded Allowed result, a legally finalizable local state, and full
+      // immutable binding between the contract record, decoded tx result, and
+      // the locally persisted intent evidence. Anything missing stays Ambiguous.
+      const observedSucceeded = distinct.length === 1 && distinct[0] === 'succeeded';
+      // Independent durable local evidence: persisted at markSignedLocal from
+      // local tx construction, bound to the attempt for this nearTxHash.
+      // NEVER substitute RPC/contract-response values for missing local evidence.
+      const attempts = this.intentStore.getAttempts(record.scopeKey);
+      const localAttempt =
+        attempts.find((a) => record.nearTxHash !== null && a.nearTxHash === record.nearTxHash) ??
+        null;
+      const localPayloadHash = localAttempt?.payloadHash ?? null;
+      const localUnsignedTx = localAttempt?.unsignedTx ?? null;
+      const normHex = (v: string | null | undefined) =>
+        v ? v.toLowerCase().replace(/^0x/, '') : null;
+      const decodedMatchesLocal =
+        !!decodedResult &&
+        !!localPayloadHash &&
+        !!localUnsignedTx &&
+        normHex(decodedResult.payload_hash ?? undefined) === normHex(localPayloadHash) &&
+        normHex(decodedResult.unsigned_tx ?? undefined) === normHex(localUnsignedTx);
+      const bindingOk =
+        !!decodedResult &&
+        decodedDecision === 'Allowed' &&
+        decodedMatchesLocal &&
+        this.contractRecordMatches(contractRecord, {
+          clientRequestId: record.clientRequestId,
+          destination: record.destination,
+          amountWei: record.amountWei,
+          evmNonce: record.evmNonce,
+          maxFeeWei:
+            record.maxFeePerGas !== null && record.gasLimit !== null
+              ? BigInt(record.maxFeePerGas) * BigInt(record.gasLimit)
+              : null,
+          payloadHash: localPayloadHash,
+          unsignedHex: localUnsignedTx ? normHex(localUnsignedTx) : null,
+        });
+      const canFinalize =
+        observedSucceeded &&
+        bindingOk &&
+        (record.state === 'Submitting' || record.state === 'Ambiguous');
+      if (!canFinalize) {
+        const updated = this.intentStore.reconcileUpdate({
+          scopeKey: record.scopeKey,
+          expectedVersion: record.version,
+          state: record.state === 'Prepared' ? 'Prepared' : 'Ambiguous',
+          contractDecision: decodedDecision,
+          contractStatus,
+          nearFinality,
+          receiptSummary: receiptJson,
+          lastError:
+            'Signed contract record without complete verified finality/binding evidence; staying unresolved (manual inspection required)',
+          releaseLocksIfTerminal: false,
+        });
+        return {
+          intentId: updated.intentId,
+          clientRequestId: updated.clientRequestId,
+          state: updated.state,
+          nearTxHash: updated.nearTxHash,
+          nearFinality,
+          contractDecision: updated.contractDecision,
+          contractStatus,
+          receiptSummary: updated.receiptSummary,
+          rpcDisagreement: false,
+          summary:
+            'Contract record is Signed but local finality/binding evidence is incomplete; staying unresolved.',
+        };
+      }
       const updated = this.intentStore.reconcileUpdate({
         scopeKey: record.scopeKey,
         expectedVersion: record.version,
         state: 'FinalizedSigned',
         contractDecision: 'Allowed',
         contractStatus: 'Signed',
-        nearFinality: nearFinality === 'unknown' ? 'succeeded' : nearFinality,
+        nearFinality: 'succeeded',
         receiptSummary: receiptJson,
         releaseLocksIfTerminal: true,
       });
@@ -1937,6 +2080,45 @@ export class AgentFence {
     return (result as RequestRecord | null) ?? null;
   }
 
+  /**
+   * Verify an on-chain contract record against trusted local payment evidence.
+   * Returns false on any missing/mismatched immutable field; callers must fail
+   * closed (Ambiguous) rather than finalizing from incomplete evidence.
+   */
+  private contractRecordMatches(
+    record: RequestRecord | null,
+    expected: {
+      clientRequestId: string;
+      destination: string;
+      amountWei: string;
+      evmNonce: number | null;
+      maxFeeWei: bigint | null;
+      payloadHash?: string | null;
+      unsignedHex?: string | null;
+    },
+  ): boolean {
+    if (!record) return false;
+    if (record.agent_id !== this.opts.agentAccount) return false;
+    if (record.client_request_id !== expected.clientRequestId) return false;
+    if (!record.destination || record.destination.toLowerCase() !== expected.destination.toLowerCase()) return false;
+    if (String(record.amount) !== expected.amountWei) return false;
+    if (expected.evmNonce === null || record.evm_nonce !== expected.evmNonce) return false;
+    if (expected.maxFeeWei === null) return false;
+    if (String(record.max_fee) !== expected.maxFeeWei.toString()) return false;
+    const expectedReserved = BigInt(expected.amountWei) + expected.maxFeeWei;
+    if (String(record.reserved) !== expectedReserved.toString()) return false;
+    if (expected.payloadHash !== undefined) {
+      if (!record.payload_hash || record.payload_hash.toLowerCase() !== expected.payloadHash?.toLowerCase()) return false;
+    }
+    if (expected.unsignedHex !== undefined) {
+      if (
+        !record.unsigned_tx ||
+        record.unsigned_tx.toLowerCase().replace(/^0x/, '') !== expected.unsignedHex?.toLowerCase()
+      ) return false;
+    }
+    return true;
+  }
+
   /** Look up a request record by `(agent_id, client_request_id)` for ambiguous-retry verification. */
   async getRequestByClientId(
     clientRequestId: string,
@@ -2024,9 +2206,46 @@ export class AgentFence {
   }
 
   async pay(args: PayArgs): Promise<PayResult> {
+    // D3.1 fail-closed durable execution gate: `pay()` can initiate signing
+    // and submission, so it requires both a configured durable intent store
+    // and an explicit intent ID before derivation, nonce selection, signing,
+    // or any network submission. Read-only methods remain store-free.
+    if (!this.intentStore) {
+      throw new AgentFenceError(
+        'CONFIG',
+        'durable payment-intent store is required for pay(); configure intentStore or intentDbPath',
+      );
+    }
+    if (!(this.intentStore instanceof SqlitePaymentIntentStore)) {
+      throw new AgentFenceError(
+        'CONFIG',
+        'pay() requires the built-in persistent SQLite intent store; custom or non-persistent stores are not supported for payment execution',
+      );
+    }
+    try {
+      // Probe the underlying DB before any signing/submission so a closed
+      // store fails closed here rather than mid-payment.
+      this.intentStore.getByScope(
+        this.opts.network,
+        this.opts.contractAccount,
+        this.opts.agentAccount,
+        '__d31_probe__',
+      );
+    } catch {
+      throw new AgentFenceError(
+        'CONFIG',
+        'intent store is closed or unavailable; durable payment execution fails closed',
+      );
+    }
+    if (!args.intentId) {
+      throw new AgentFenceError(
+        'CONFIG',
+        'intentId is required for pay(); durable payment execution fails closed without it',
+      );
+    }
     const clientRequestId = validateClientRequestId(args.clientRequestId);
     const destination = normalizeDestination(args.to);
-    const intentId = args.intentId !== undefined ? validateIntentId(args.intentId) : undefined;
+    const intentId = validateIntentId(args.intentId);
 
     // F01: Reload grant registry on EVERY `pay()` call when file-backed, and freeze
     // ONE immutable validated grant snapshot for the entire execution.
@@ -2228,26 +2447,30 @@ export class AgentFence {
           requestRecord: existingRecord,
         });
         if (this.intentStore && intentRecord && ownerToken) {
-          if (existingRecord.status === 'Signed') {
-            this.intentStore.markFinalizedSigned({
-              scopeKey: intentRecord.scopeKey,
-              expectedVersion: currentVersion,
-              ownerToken,
-              contractDecision: 'Allowed',
-              contractStatus: 'Signed',
-              nearFinality: 'succeeded',
-            });
-          } else {
-            this.intentStore.markAmbiguous({
-              scopeKey: intentRecord.scopeKey,
-              expectedVersion: currentVersion,
-              ownerToken,
-              lastError: preCheck.reason,
-              contractDecision: 'Allowed',
-              contractStatus: existingRecord.status,
-              nearFinality: 'unknown',
-            });
-          }
+          // Never finalize from Prepared on preflight evidence alone. Verify
+          // immutable binding against locally computed payment evidence; any
+          // mismatch/missing field fail-closes to Ambiguous (locks preserved
+          // by markAmbiguous semantics) and the throw below prevents signing.
+          const bindingOk = this.contractRecordMatches(existingRecord, {
+            clientRequestId,
+            destination,
+            amountWei: args.amountWei.toString(),
+            evmNonce: fees.nonce,
+            maxFeeWei: fees.max_fee_per_gas * BigInt(spendArgs.gas_limit),
+            payloadHash: localTx.payloadHash,
+            unsignedHex: localUnsignedHex,
+          });
+          this.intentStore.markAmbiguous({
+            scopeKey: intentRecord.scopeKey,
+            expectedVersion: currentVersion,
+            ownerToken,
+            lastError: bindingOk
+              ? `existing contract record verified (${preCheck.reason}); local intent has no submission attempt/finality evidence, manual reconciliation required`
+              : `existing contract record evidence missing or mismatched immutable parameters; ${preCheck.reason}`,
+            contractDecision: 'Allowed',
+            contractStatus: existingRecord.status,
+            nearFinality: 'unknown',
+          });
         }
         throw new AgentFenceError(
           'NETWORK',
@@ -2272,6 +2495,8 @@ export class AgentFence {
                   amountWei: args.amountWei.toString(),
                   chainId: 11155111,
                 }),
+                payloadHash: localTx.payloadHash,
+                unsignedTx: localTx.unsignedTx,
               }
             : undefined;
         result =
