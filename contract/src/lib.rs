@@ -5729,14 +5729,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fee_inclusive_per_tx_limit_boundary_regression() {
+        // amount == per_tx_limit - fee: total cost equals the limit, accepted.
+        let mut c = fresh_fence_with("owner.near", T, DEFAULT_BALANCE_NEAR, Vec::new());
+        let agent = prop_register_agent(&mut c, ONE_ETH, 5 * ONE_ETH);
+        let boundary = ONE_ETH - DEFAULT_FEE_WEI;
+        accept_and_drop_promise(prop_spend_with_nonce(
+            &mut c,
+            &agent,
+            EVM_DEST,
+            boundary,
+            0,
+            "fee-boundary-ok",
+        ));
+        assert_eq!(c.get_spent_today(agent.clone()), U128(ONE_ETH));
+
+        // amount == boundary + 1 wei: total cost is limit + 1, blocked.
+        let out = unwrap_value(prop_spend_with_nonce(
+            &mut c,
+            &agent,
+            EVM_DEST,
+            boundary + 1,
+            1,
+            "fee-boundary-over",
+        ));
+        assert_eq!(out.decision, Decision::Blocked);
+        assert_eq!(out.reason.as_deref(), Some("exceeds per_tx_limit"));
+        assert_eq!(c.get_spent_today(agent.clone()), U128(ONE_ETH));
+    }
+
     // --- P10: Callback binding and idempotency (INV-07) ---
     // Note: Contract validates `SignResult` structure (`recovery_id in {0, 1}`,
     // non-empty ASCII hex `big_r` & `s`), NOT full ECDSA cryptographic recovery.
     proptest! {
         #[test]
         fn prop_callback_binding_and_idempotency(
-            amount1 in 1u128..=ONE_ETH,
-            amount2 in 1u128..=ONE_ETH,
+            // Fee-inclusive admission: cost = amount + DEFAULT_FEE_WEI must
+            // fit the ONE_ETH per-tx limit, so amount domain excludes the fee.
+            amount1 in 1u128..=(ONE_ETH - DEFAULT_FEE_WEI),
+            amount2 in 1u128..=(ONE_ETH - DEFAULT_FEE_WEI),
             tamper_kind in 0u8..=8,
             outcome_kind in 0u8..=3,
             dup_count in 1u8..=3,
