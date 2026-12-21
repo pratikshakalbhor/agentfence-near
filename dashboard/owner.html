@@ -126,15 +126,24 @@
       </svg>
       AgentFence
     </a>
-    <a href="index.html">Try it</a>
-    <a href="live.html">Live log</a>
-    <a href="docs.html">Docs</a>
-    <a href="owner.html" aria-current="page">Owner</a>
+    <a href="index.html">Overview</a>
+    <a href="index.html#simulator">Payment Simulator</a>
+    <a href="live.html">Live Testnet</a>
+    <a href="owner.html" aria-current="page">Governance</a>
+    <a href="docs.html">Security &amp; Documentation</a>
   </nav>
 
+  <div class="deploy-bar">
+    <label>Deployment
+      <select id="deployment-select" aria-label="Deployment profile"></select>
+    </label>
+    <span id="deployment-status" class="muted"></span>
+  </div>
+  <div class="banner offline" id="owner-offline-banner" style="display:none" role="status"></div>
+
   <header class="hero">
-    <h1 class="hero-title">Owner <span class="accent-word">panel</span></h1>
-    <p class="hero-sub">Read-only V2 governance view and local CLI command generator. No browser signing, no stored keys, no wallet connection.</p>
+    <h1 class="hero-title">Governance <span class="accent-word">panel</span></h1>
+    <p class="hero-sub">Read-only V2 governance view and local CLI command generator. No browser signing, no stored keys, no wallet connection. Command generation is disabled in offline mode.</p>
   </header>
 
   <section class="card op-card" style="margin-bottom:var(--gap);" id="gov-card">
@@ -242,16 +251,17 @@
 </div>
 
 <script src="config.js"></script>
+<script src="rpc.js"></script>
 <script>
 // Config comes from dashboard/config.js. No keys, no wallet, no web storage.
 const CFG = window.AGENTFENCE_CONFIG || {};
-const CONTRACT_ACCOUNT = String(CFG.CONTRACT_ACCOUNT || '');
-const AGENT_ACCOUNT = String(CFG.AGENT_ACCOUNT || '');
-const OWNER_ACCOUNT = String(CFG.OWNER_ACCOUNT || '');
+const dep = window.AFRpc.deployment();
+const CONTRACT_ACCOUNT = String(dep.CONTRACT_ACCOUNT || '');
+const AGENT_ACCOUNT = String(dep.AGENT_ACCOUNT || '');
+const OWNER_ACCOUNT = String(dep.OWNER_ACCOUNT || '');
 const NETWORK_ID = 'testnet';
-const RPC_ENDPOINTS = (Array.isArray(CFG.RPC_URLS) && CFG.RPC_URLS.length)
-  ? CFG.RPC_URLS.slice()
-  : ['https://test.rpc.fastnear.com'];
+let governanceOffline = false;
+const rpcView = (m, a) => window.AFRpc.view(m, a);
 
 const MIN_TIMELOCK_NANOS = 600000000000n;     // 10 minutes
 const DEFAULT_TIMELOCK_NANOS = 3600000000000n; // 1 hour
@@ -339,64 +349,7 @@ function staleReasonFor(proposal, gov, agentVersion) {
   return null;
 }
 
-// ---- RPC client ----
-const rpcSkipUntil = new Map();
-let rpcLastGood = RPC_ENDPOINTS[0];
-let rpcId = 1;
-
-function rpcOrder() {
-  const now = Date.now();
-  const available = RPC_ENDPOINTS.filter((u) => (rpcSkipUntil.get(u) || 0) <= now);
-  const pool = available.length ? available : RPC_ENDPOINTS.slice();
-  const ordered = [];
-  if (pool.includes(rpcLastGood)) ordered.push(rpcLastGood);
-  for (const u of pool) if (!ordered.includes(u)) ordered.push(u);
-  return ordered;
-}
-
-async function rpcView(method, args) {
-  const body = {
-    jsonrpc: '2.0',
-    id: String(rpcId++),
-    method: 'query',
-    params: {
-      request_type: 'call_function',
-      account_id: CONTRACT_ACCOUNT,
-      method_name: method,
-      args_base64: btoa(JSON.stringify(args)),
-      finality: 'final',
-    },
-  };
-  let lastErr = null;
-  for (const url of rpcOrder()) {
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        cache: 'no-store',
-        body: JSON.stringify(body),
-      });
-      if (res.status === 429 || !res.ok) {
-        rpcSkipUntil.set(url, Date.now() + 60000);
-        lastErr = new Error(`RPC HTTP ${res.status}`);
-        continue;
-      }
-      const json = await res.json();
-      if (json.error) {
-        lastErr = new Error(json.error.message || JSON.stringify(json.error));
-        continue;
-      }
-      rpcLastGood = url;
-      const text = new TextDecoder().decode(new Uint8Array(json.result.result));
-      return parseLosslessJson(text);
-    } catch (e) {
-      rpcSkipUntil.set(url, Date.now() + 60000);
-      lastErr = e;
-      continue;
-    }
-  }
-  throw lastErr || new Error('RPC request failed');
-}
+// ---- RPC client: shared layer in dashboard/rpc.js ----
 
 function opEthToWei(eth) {
   const s = String(eth).trim();
@@ -590,6 +543,10 @@ function buildCommandList() {
 }
 
 function renderOp() {
+  if (governanceOffline) {
+    $('op-cmds-container').innerHTML = '<p class="muted">Command generation disabled while offline. Reconnect to generate commands for the selected deployment.</p>';
+    return;
+  }
   const signer = $('op-signer').value.trim();
   $('op-target-meta').innerHTML =
     `<strong>Network:</strong> <code>${esc(NETWORK_ID)}</code> &middot; ` +
@@ -729,8 +686,20 @@ try {
   $('op-agent').value = AGENT_ACCOUNT;
   $('op-signer').value = OWNER_ACCOUNT;
   $('op-delay-nanos').value = String(DEFAULT_TIMELOCK_NANOS);
+  window.AFRpc.mountDeploymentBar($('deployment-select'), $('deployment-status'));
   renderOp();
   loadGovernanceStatus();
+  window.AFRpc.probe().then((ok) => {
+    if (!ok) {
+      governanceOffline = true;
+      const b = $('owner-offline-banner');
+      if (b) {
+        b.style.display = 'block';
+        b.innerHTML = '<strong>Offline.</strong> Live governance data and CLI command generation are unavailable while RPC is unreachable. <a href="index.html#simulator">Open the offline demo simulator</a> instead.';
+      }
+      renderOp();
+    }
+  });
   $('gov-refresh').addEventListener('click', loadGovernanceStatus);
   [
     'op-agent', 'op-signer', 'op-destination', 'op-per-tx', 'op-daily-cap',

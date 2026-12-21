@@ -69,28 +69,60 @@
       </svg>
       AgentFence
     </a>
-    <a href="index.html" aria-current="page">Try it</a>
-    <a href="live.html">Live log</a>
-    <a href="docs.html">Docs</a>
+    <a href="index.html" aria-current="page">Overview</a>
+    <a href="index.html#simulator">Payment Simulator</a>
+    <a href="live.html">Live Testnet</a>
+    <a href="owner.html">Governance</a>
+    <a href="docs.html">Security &amp; Documentation</a>
   </nav>
+
+  <div class="deploy-bar">
+    <label>Deployment
+      <select id="deployment-select" aria-label="Deployment profile"></select>
+    </label>
+    <span id="deployment-status" class="muted"></span>
+  </div>
+  <div class="banner offline" id="offline-banner" style="display:none" role="status"></div>
 
   <header class="hero hero-glow">
     <h1 class="hero-title">The agent asks.<br>The contract <span class="accent-word">decides.</span></h1>
-    <p class="hero-sub">Give an AI agent money without giving it the keys.</p>
+    <p class="hero-sub">AgentFence lets an AI agent request payments without ever holding signing keys or full account access. A NEAR smart contract enforces spending policy, replay protection, and sequential nonces before MPC signing; the agent only ever holds a function-call key scoped to `request_spend`.</p>
+    <div class="metrics" aria-label="Verified project metrics">
+      <div class="card metric"><b>268</b><span>automated tests (Rust 84 · SDK 148 · CLI 26 · MCP 10)</span></div>
+      <div class="card metric"><b>18</b><span>tested security invariants</span></div>
+      <div class="card metric"><b>100</b><span>benchmark scenarios (70 invalid)</span></div>
+      <div class="card metric"><b>70/70</b><span>invalid benchmark requests rejected</span></div>
+      <div class="card metric"><b>v2.0.0-preview.1</b><span>experimental portfolio/testnet release — not production-ready</span></div>
+    </div>
+    <div class="flow" aria-label="Payment flow">
+      <span class="node">AI Agent</span><span class="arrow">→</span>
+      <span class="node">SDK (durable intent, zero-retry submit)</span><span class="arrow">→</span>
+      <span class="node">NEAR Policy Contract</span><span class="arrow">→</span>
+      <span class="node">MPC Signing (Chain Signatures)</span><span class="arrow">→</span>
+      <span class="node">Ethereum Sepolia</span>
+    </div>
+    <p class="muted" style="font-size:0.88rem;">Browser simulator is read-only: it never submits transactions or requests signatures. The contract remains authoritative.</p>
   </header>
 
   <div class="bento" aria-live="polite">
 
     <!-- ── Playground (large, spans 2 col × 2 row) ── -->
-    <section class="card bento-playground" aria-label="Try it playground">
-      <h2>Try it</h2>
-      <p class="muted" style="margin:0 0 18px;">Simulation using the live on-chain policy. No transaction is sent.</p>
+    <section class="card bento-playground" id="simulator" aria-label="Payment simulator">
+      <h2>Payment Simulator</h2>
+      <p class="muted" style="margin:0 0 10px;">Read-only policy simulation. No transaction is sent and no signature is requested.</p>
+      <div class="mode-toggle" role="group" aria-label="Simulator mode">
+        <button type="button" class="btn-link" id="mode-live" aria-pressed="true">Live read-only policy</button>
+        <button type="button" class="btn-link" id="mode-offline" aria-pressed="false">Offline demo (illustrative fixture)</button>
+      </div>
+      <div class="banner" id="sim-mode-note" style="margin-top:0;">Live mode reads current policy from the selected deployment via read-only RPC calls.</div>
 
       <div class="scenarios" role="group" aria-label="Scenarios">
-        <button type="button" data-scenario="A" aria-pressed="true">Legit invoice</button>
-        <button type="button" data-scenario="B" aria-pressed="false">Injected: new address</button>
-        <button type="button" data-scenario="C" aria-pressed="false">Injected: huge amount</button>
-        <button type="button" data-scenario="D" aria-pressed="false">Agent paused</button>
+        <button type="button" data-scenario="A" aria-pressed="true">Authorized payment</button>
+        <button type="button" data-scenario="B" aria-pressed="false">Unauthorized destination</button>
+        <button type="button" data-scenario="C" aria-pressed="false">Excessive amount</button>
+        <button type="button" data-scenario="E" aria-pressed="false">Fee-inclusive boundary</button>
+        <button type="button" data-scenario="D" aria-pressed="false">Paused agent</button>
+        <button type="button" data-scenario="F" aria-pressed="false">Revoked agent</button>
       </div>
 
       <form id="check-form" aria-label="Request check">
@@ -105,6 +137,11 @@
           <input id="f-amount" name="amount" type="text"
                  placeholder="0.001" required inputmode="decimal" autocomplete="off">
         </label>
+        <label>
+          Max fee (gwei per gas)
+          <input id="f-fee" name="fee" type="text" value="1"
+                 required inputmode="decimal" autocomplete="off">
+        </label>
         <div>
           <button type="submit" id="btn-run" class="btn btn-primary">Run check</button>
         </div>
@@ -112,6 +149,7 @@
 
       <ul class="checks" id="checks" aria-live="polite"></ul>
       <p class="warns" id="check-note"></p>
+      <p class="muted" style="font-size:0.82rem;">Not checked by this browser simulator (contract is authoritative): sequential nonce, prepaid gas, MPC deposit reserve, duplicate client-request IDs, per-minute/daily request-rate limits, and global pause state in offline mode.</p>
 
       <!-- Glass result card -->
       <div class="result" id="result" role="status"></div>
@@ -171,7 +209,7 @@
       <div class="steps">
         <div class="step">
           <b>1) Pick an invoice</b>
-          Choose one of the four scenarios above, or fill the form yourself.
+          Choose one of the six scenarios above, or fill the form yourself.
         </div>
         <div class="step">
           <b>2) Watch the contract check the rules</b>
@@ -189,14 +227,30 @@
 </div><!-- /.wrap -->
 
 <script src="config.js"></script>
+<script src="rpc.js"></script>
 <script>
 (function () {
-  // RPC providers from official NEAR docs: https://docs.near.org/api/rpc/providers
   var cfg = window.AGENTFENCE_CONFIG || {};
-  var CONTRACT_ACCOUNT = cfg.CONTRACT_ACCOUNT;
-  var AGENT_ACCOUNT = cfg.AGENT_ACCOUNT;
-  var EVM_ADDRESS = cfg.EVM_ADDRESS;
-  var RPC_ENDPOINTS = (Array.isArray(cfg.RPC_URLS) && cfg.RPC_URLS.length) ? cfg.RPC_URLS.slice() : ['https://test.rpc.fastnear.com'];
+  var dep = window.AFRpc.deployment();
+  var CONTRACT_ACCOUNT = dep.CONTRACT_ACCOUNT;
+  var AGENT_ACCOUNT = dep.AGENT_ACCOUNT;
+  var EVM_ADDRESS = dep.EVM_ADDRESS;
+  var rpcView = function (m, a) { return window.AFRpc.view(m, a); };
+  var offlineMode = new URLSearchParams(location.search).get('mode') === 'offline';
+  var FIXTURE = cfg.DEMO_FIXTURE || { policy: { per_tx_limit: '1000000000000000', daily_cap: '10000000000000000', paused: false }, spentToday: '0', revoked: false, allowlisted: [] };
+  function setOffline(on, reason) {
+    offlineMode = on;
+    var b = $('offline-banner');
+    if (b) {
+      b.style.display = on ? 'block' : 'none';
+      if (on) b.innerHTML = '<strong>Offline demo mode.</strong> ' + esc(reason || 'Showing illustrative fixture data — not blockchain records.') + ' <button type="button" class="btn-link" id="exit-offline">Reconnect</button>';
+      var exit = $('exit-offline');
+      if (exit) exit.addEventListener('click', function () { var u = new URL(location.href); u.searchParams.delete('mode'); location.href = u.toString(); });
+    }
+    var liveBtn = $('mode-live'), offBtn = $('mode-offline');
+    if (liveBtn) liveBtn.setAttribute('aria-pressed', on ? 'false' : 'true');
+    if (offBtn) offBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
 
   var $ = (id) => document.getElementById(id);
   var WEI_PER_ETH = 10n ** 18n;
@@ -236,59 +290,16 @@
     return addr.length > 14 ? `${addr.slice(0, 7)}…${addr.slice(-6)}` : addr;
   }
 
-  // ---- RPC client: fallback endpoints, skip on 429/network for 60s, remember last working ----
-  var rpcSkipUntil = new Map();
-  var rpcLastGood = RPC_ENDPOINTS[0];
-  var rpcId = 1;
-  function rpcOrder() {
-    var now = Date.now();
-    var available = RPC_ENDPOINTS.filter((u) => (rpcSkipUntil.get(u) || 0) <= now);
-    var pool = available.length ? available : RPC_ENDPOINTS.slice();
-    var ordered = [];
-    if (pool.indexOf(rpcLastGood) !== -1) ordered.push(rpcLastGood);
-    for (var i = 0; i < pool.length; i++) if (ordered.indexOf(pool[i]) === -1) ordered.push(pool[i]);
-    return ordered;
-  }
-  async function rpcView(method, args) {
-    var body = {
-      jsonrpc: '2.0',
-      id: String(rpcId++),
-      method: 'query',
-      params: {
-        request_type: 'call_function',
-        account_id: CONTRACT_ACCOUNT,
-        method_name: method,
-        args_base64: btoa(JSON.stringify(args)),
-        finality: 'final',
-      },
-    };
-    var lastErr = null;
-    var order = rpcOrder();
-    for (var i = 0; i < order.length; i++) {
-      var url = order[i];
-      try {
-        var res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store', body: JSON.stringify(body) });
-        if (res.status === 429) { rpcSkipUntil.set(url, Date.now() + 60000); lastErr = new Error('RPC HTTP 429'); continue; }
-        if (!res.ok) { rpcSkipUntil.set(url, Date.now() + 60000); lastErr = new Error('RPC HTTP ' + res.status); continue; }
-        var json = await res.json();
-        if (json.error) { lastErr = new Error(json.error.message || JSON.stringify(json.error)); continue; }
-        rpcLastGood = url;
-        var text = new TextDecoder().decode(new Uint8Array(json.result.result));
-        return JSON.parse(text);
-      } catch (e) {
-        rpcSkipUntil.set(url, Date.now() + 60000);
-        lastErr = e;
-        continue;
-      }
-    }
-    throw lastErr || new Error('RPC request failed');
-  }
+  // RPC via shared layer (dashboard/rpc.js): failover, timeouts, typed errors.
 
   var scenarios = {
     A: { destination: '0x1111111111111111111111111111111111111111', amountEth: '0.001', simulatePaused: false },
     B: { destination: '0x2222222222222222222222222222222222222222', amountEth: '0.05',  simulatePaused: false },
     C: { destination: '0x1111111111111111111111111111111111111111', amountEth: '5',     simulatePaused: false },
     D: { destination: '0x1111111111111111111111111111111111111111', amountEth: '0.001', simulatePaused: true  },
+    // Fee-inclusive boundary for the default 1 gwei fee: amount + 0.000021 ETH fee == 0.001 ETH per-tx limit exactly.
+    E: { destination: '0x1111111111111111111111111111111111111111', amountEth: '0.000979', simulatePaused: false },
+    F: { destination: '0x1111111111111111111111111111111111111111', amountEth: '0.001', simulatePaused: false, simulateRevoked: true },
   };
 
   var scenarioButtons = document.querySelectorAll('[data-scenario]');
@@ -319,38 +330,67 @@
   async function runCheck() {
     var destination = $('f-destination').value.trim();
     var amountEth   = $('f-amount').value.trim();
+    var feeGwei     = $('f-fee').value.trim();
     var list = $('checks');
     list.innerHTML = '';
     $('result').style.display = 'none';
     $('check-note').textContent = '';
-    var pausedSimulation = document.querySelector('[aria-pressed="true"]')?.dataset.scenario === 'D';
+    var activeScenario = document.querySelector('[data-scenario][aria-pressed="true"]')?.dataset.scenario;
+    var pausedSimulation = activeScenario === 'D';
+    var revokedSimulation = activeScenario === 'F';
 
-    let policy;
-    try { policy = await rpcView('get_policy', { agent_id: AGENT_ACCOUNT }); }
-    catch (e) {
-      setCheckRow(0, 'policy exists', 'fail', String(e.message));
-      var r = $('result');
-      r.className = 'result bad';
-      r.innerHTML = `<span class="sim">Simulation — no transaction sent</span><span class="verdict">BLOCKED</span><br><span class="muted">RPC failed: ${esc(e.message)}</span>`;
-      r.style.display = 'block';
+    var amountWei, feeWei;
+    var parseErr = null;
+    try {
+      amountWei = ethToWei(amountEth);
+      feeWei = ethToWei(feeGwei) * 21000n / 1000000000n; // gwei -> wei per gas * gas limit
+    } catch (e) { parseErr = e.message || 'bad amount format'; }
+    var costWei = amountWei != null ? amountWei + feeWei : 0n;
+
+    if (parseErr) {
+      list.innerHTML = '';
+      setCheckRow(2, 'amount > 0', 'fail', parseErr);
+      var result = $('result');
+      result.className = 'result bad';
+      result.innerHTML = `<span class="sim">Simulation — no transaction sent</span><span class="verdict">ERROR</span><br><span class="muted">${esc(parseErr)}</span>`;
+      result.style.display = 'block';
       return;
     }
 
-    var spent = BigInt((await rpcView('get_spent_today', { agent_id: AGENT_ACCOUNT })) ?? '0');
-    var amountWei;
-    try { amountWei = ethToWei(amountEth); } catch { setCheckRow(2, 'amount > 0', 'fail', 'bad amount format'); return; }
-
+    let policy, spent, allowlisted, revoked;
     var dest = destination.startsWith('evm:') ? destination : `evm:${destination}`;
-    var allowlisted = await rpcView('is_destination_allowed', { agent_id: AGENT_ACCOUNT, destination: dest });
+    if (offlineMode) {
+      policy = FIXTURE.policy;
+      spent = BigInt(FIXTURE.spentToday);
+      allowlisted = FIXTURE.allowlisted.map(function (d) { return d.toLowerCase(); }).indexOf(dest.toLowerCase()) !== -1;
+      revoked = revokedSimulation ? true : FIXTURE.revoked;
+    } else {
+      try {
+        policy = await rpcView('get_policy', { agent_id: AGENT_ACCOUNT });
+        spent = BigInt((await rpcView('get_spent_today', { agent_id: AGENT_ACCOUNT })) ?? '0');
+        allowlisted = await rpcView('is_destination_allowed', { agent_id: AGENT_ACCOUNT, destination: dest });
+        revoked = revokedSimulation ? true : (await rpcView('is_agent_revoked', { agent_id: AGENT_ACCOUNT })) === true;
+      } catch (e) {
+        // RPC failure is NOT a policy rejection: show unavailable + offer offline demo.
+        setOffline(true, 'Live RPC unavailable (' + (e.kind === 'network' ? 'network/DNS failure' : 'RPC error') + ': ' + e.message + '). Simulator switched to illustrative offline fixture.');
+        policy = FIXTURE.policy;
+        spent = BigInt(FIXTURE.spentToday);
+        allowlisted = FIXTURE.allowlisted.map(function (d) { return d.toLowerCase(); }).indexOf(dest.toLowerCase()) !== -1;
+        revoked = revokedSimulation ? true : FIXTURE.revoked;
+      }
+    }
     var paused = pausedSimulation ? true : policy.paused;
+    var MAX_FEE_WEI = 5000000000000000n;
 
     var checks = [
       { label: 'policy exists', ok: policy != null, reason: 'no policy for agent' },
+      { label: 'agent not revoked', ok: !revoked, reason: 'agent is revoked' },
       { label: 'agent not paused', ok: !paused, reason: 'agent is paused' },
       { label: 'amount > 0', ok: amountWei > 0n, reason: 'amount must be greater than zero' },
       { label: 'destination allowlisted', ok: allowlisted === true, reason: 'destination not allowlisted' },
-      { label: 'amount ≤ per_tx_limit', ok: amountWei <= BigInt(policy.per_tx_limit), reason: 'exceeds per_tx_limit' },
-      { label: 'spent_today + amount ≤ daily_cap', ok: spent + amountWei <= BigInt(policy.daily_cap), reason: 'exceeds daily_cap' },
+      { label: 'fee within max_fee_cap', ok: feeWei <= MAX_FEE_WEI, reason: 'fee exceeds max_fee_cap' },
+      { label: 'amount + fee reserve ≤ per_tx_limit (fee-inclusive)', ok: costWei <= BigInt(policy.per_tx_limit), reason: 'exceeds per_tx_limit' },
+      { label: 'spent_today + amount + fee ≤ daily_cap (fee-inclusive)', ok: spent + costWei <= BigInt(policy.daily_cap), reason: 'exceeds daily_cap' },
     ];
 
     var failed = -1;
@@ -362,15 +402,17 @@
     }
 
     var result = $('result');
+    var modeLabel = offlineMode ? 'Offline demo (illustrative fixture) — no transaction sent' : 'Simulation using live on-chain policy — no transaction sent';
     if (failed >= 0) {
       result.className = 'result bad';
-      result.innerHTML = `<span class="sim">Simulation using the live on-chain policy — no transaction sent</span><span class="verdict">BLOCKED</span><br><span class="muted">${esc(checks[failed].reason)}</span>`;
+      result.innerHTML = `<span class="sim">${modeLabel}</span><span class="verdict">BLOCKED</span><br><span class="muted">${esc(checks[failed].reason)}</span>`;
     } else {
       result.className = 'result ok';
-      result.innerHTML = `<span class="sim">Simulation using the live on-chain policy — no transaction sent</span><span class="verdict">ALLOWED</span><br><span class="muted">The contract would ask the MPC to sign a Sepolia transaction.</span>`;
+      result.innerHTML = `<span class="sim">${modeLabel}</span><span class="verdict">ALLOWED</span><br><span class="muted">The contract would ask the MPC to sign a Sepolia transaction. (Browser estimate — contract remains authoritative.)</span>`;
     }
     result.style.display = 'block';
-    if (pausedSimulation && failed === 1) $('check-note').textContent = 'NOTE: scenario D forces paused=true locally; the real agent was not paused.';
+    if (pausedSimulation && failed === 2) $('check-note').textContent = 'NOTE: scenario D forces paused=true locally; the real agent was not paused.';
+    if (revokedSimulation && failed === 1) $('check-note').textContent = 'NOTE: scenario F forces revoked=true locally; the real agent was not revoked.';
   }
 
   $('check-form').addEventListener('submit', function (e) {
@@ -436,14 +478,14 @@
       renderStats(lastGood, '');
       scheduleNext(20000);
     } catch (err) {
-      if (lastGood) {
+      if (lastGood && !offlineMode) {
         renderStats(lastGood, ' — RPC busy, showing last data');
+      } else if (offlineMode) {
+        renderStats({ policy: FIXTURE.policy, spent: FIXTURE.spentToday, audit: [], updatedAt: new Date() }, ' — offline demo fixture (illustrative, not live)');
       } else {
-        var msg = `failed to load: ${err.message}`;
-        ['stat-policy', 'stat-spent', 'stat-status'].forEach((id) => { $(id).innerHTML = `<span class="err">${esc(msg)}</span>`; });
-        var limitsEl = $('stat-status-limits'); if (limitsEl) limitsEl.innerHTML = '';
-        $('updated').textContent = 'error';
-        var noteEl = $('refresh-note'); if (noteEl) noteEl.textContent = '';
+        // No live data and no cache: switch to labeled offline demo instead of a raw error dead-end.
+        setOffline(true, 'Live RPC unavailable (' + (err.kind || 'error') + ': ' + err.message + '). Showing illustrative offline fixture — not blockchain records.');
+        renderStats({ policy: FIXTURE.policy, spent: FIXTURE.spentToday, audit: [], updatedAt: new Date() }, ' — offline demo fixture (illustrative, not live)');
       }
       if (backoffMs < 30000) backoffMs = 30000; else backoffMs = Math.min(backoffMs * 2, 300000);
       scheduleNext(backoffMs);
@@ -452,6 +494,13 @@
     }
   }
 
+  window.AFRpc.mountDeploymentBar($('deployment-select'), $('deployment-status'));
+  $('mode-live').addEventListener('click', () => { var u = new URL(location.href); u.searchParams.delete('mode'); location.href = u.toString(); });
+  $('mode-offline').addEventListener('click', () => { var u = new URL(location.href); u.searchParams.set('mode', 'offline'); location.href = u.toString(); });
+  if (offlineMode) {
+    setOffline(true, 'Offline demo mode (illustrative fixture) — not blockchain evidence.');
+    renderStats({ policy: FIXTURE.policy, spent: FIXTURE.spentToday, audit: [], updatedAt: new Date() }, ' — offline demo fixture (illustrative, not live)');
+  }
   refreshStats(true);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshStats(true); });
 })();

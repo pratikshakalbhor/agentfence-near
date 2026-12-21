@@ -58,14 +58,24 @@
       </svg>
       AgentFence
     </a>
-    <a href="index.html">Try it</a>
-    <a href="live.html" aria-current="page">Live log</a>
-    <a href="docs.html">Docs</a>
+    <a href="index.html">Overview</a>
+    <a href="index.html#simulator">Payment Simulator</a>
+    <a href="live.html" aria-current="page">Live Testnet</a>
+    <a href="owner.html">Governance</a>
+    <a href="docs.html">Security &amp; Documentation</a>
   </nav>
 
+  <div class="deploy-bar">
+    <label>Deployment
+      <select id="deployment-select" aria-label="Deployment profile"></select>
+    </label>
+    <span id="deployment-status" class="muted"></span>
+  </div>
+  <div class="banner offline" id="live-offline-banner" style="display:none" role="status"></div>
+
   <header class="hero">
-    <h1 class="hero-title">Live <span class="accent-word">log</span></h1>
-    <p class="hero-sub">The agent can ask. The contract decides.</p>
+    <h1 class="hero-title">Live <span class="accent-word">testnet</span></h1>
+    <p class="hero-sub">Read-only audit log and policy for the selected deployment, fetched live via public RPC. Data source and freshness are shown below; on RPC failure nothing is silently replaced with synthetic records.</p>
   </header>
 
   <!-- Shared config lives in dashboard/config.js (loaded below). -->
@@ -112,11 +122,13 @@
 </div>
 
 <script src="config.js"></script>
+<script src="rpc.js"></script>
 <script>
 // Config comes from dashboard/config.js. RPC providers from official NEAR docs:
 // https://docs.near.org/api/rpc/providers (Testnet public endpoints).
-const { CONTRACT_ACCOUNT, AGENT_ACCOUNT, RPC_URLS, EVM_ADDRESS, OWNER_ACCOUNT, NEAR_EXPLORER_TX_BASE } = window.AGENTFENCE_CONFIG;
-const RPC_ENDPOINTS = (Array.isArray(RPC_URLS) && RPC_URLS.length) ? RPC_URLS.slice() : ['https://test.rpc.fastnear.com'];
+const dep = window.AFRpc.deployment();
+const { CONTRACT_ACCOUNT, AGENT_ACCOUNT, EVM_ADDRESS, NEAR_EXPLORER_TX_BASE } = dep;
+const rpcView = (m, a) => window.AFRpc.view(m, a);
 // ======================================================================
 
 const $ = (id) => document.getElementById(id);
@@ -160,70 +172,7 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
-// ---- RPC client: fallback endpoints, skip on 429/network for 60s, remember last working ----
-const rpcSkipUntil = new Map(); // url -> timestamp ms
-let rpcLastGood = RPC_ENDPOINTS[0];
-let rpcId = 1;
-
-function rpcOrder() {
-  const now = Date.now();
-  const available = RPC_ENDPOINTS.filter((u) => (rpcSkipUntil.get(u) || 0) <= now);
-  const pool = available.length ? available : RPC_ENDPOINTS.slice();
-  const ordered = [];
-  if (pool.includes(rpcLastGood)) ordered.push(rpcLastGood);
-  for (const u of pool) if (!ordered.includes(u)) ordered.push(u);
-  return ordered;
-}
-
-async function rpcView(method, args) {
-  const body = {
-    jsonrpc: '2.0',
-    id: String(rpcId++),
-    method: 'query',
-    params: {
-      request_type: 'call_function',
-      account_id: CONTRACT_ACCOUNT,
-      method_name: method,
-      args_base64: btoa(JSON.stringify(args)),
-      finality: 'final',
-    },
-  };
-  let lastErr = null;
-  for (const url of rpcOrder()) {
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        cache: 'no-store',
-        body: JSON.stringify(body),
-      });
-      if (res.status === 429) {
-        rpcSkipUntil.set(url, Date.now() + 60000);
-        lastErr = new Error('RPC HTTP 429');
-        continue;
-      }
-      if (!res.ok) {
-        rpcSkipUntil.set(url, Date.now() + 60000);
-        lastErr = new Error(`RPC HTTP ${res.status}`);
-        continue;
-      }
-      const json = await res.json();
-      if (json.error) {
-        lastErr = new Error(json.error.message || JSON.stringify(json.error));
-        continue;
-      }
-      rpcLastGood = url;
-      const bytes = json.result.result;
-      const text = new TextDecoder().decode(new Uint8Array(bytes));
-      return JSON.parse(text);
-    } catch (e) {
-      rpcSkipUntil.set(url, Date.now() + 60000);
-      lastErr = e;
-      continue;
-    }
-  }
-  throw lastErr || new Error('RPC request failed');
-}
+// RPC client: shared layer in dashboard/rpc.js (failover, timeouts, typed errors).
 
 
 
@@ -364,7 +313,7 @@ async function refresh(force) {
       if (els.note) els.note.textContent = ' — RPC busy, showing last data';
       els.updated.classList.add('err');
     } else {
-      const snap = await loadSnapshot();
+      const snap = dep.kind === 'v1' ? await loadSnapshot() : null;
       if (snap && snap.policy) {
         snapshotGeneratedAt = snap.generatedAt || 'unknown time';
         const audit = Array.isArray(snap.audit) ? snap.audit.slice() : [];
@@ -372,9 +321,17 @@ async function refresh(force) {
         auditFullyLoaded = true;
         renderData({ policy: snap.policy, spent: snap.spentToday ?? '0', audit, updatedAt: new Date(snap.generatedAt || Date.now()) }, '');
       } else {
-        els.updated.textContent = `last refresh failed: ${esc(err.message)}`;
+        els.updated.textContent = `live data unavailable: ${esc(err.message)}`;
         els.updated.classList.add('err');
         if (els.note) els.note.textContent = '';
+        var lb = $('live-offline-banner');
+        if (lb) {
+          lb.style.display = 'block';
+          lb.innerHTML = '<strong>Live testnet data unavailable.</strong> This is an RPC/network failure — not a policy rejection, and no synthetic records have been substituted. ' +
+            '<a href="index.html#simulator">Open the offline demo simulator</a> or <button type="button" class="btn-link" id="live-retry">Retry</button>';
+          var rb = $('live-retry');
+          if (rb) rb.addEventListener('click', () => refresh(true));
+        }
         if (els.snapshotNote) { els.snapshotNote.style.display = 'none'; els.snapshotNote.textContent = ''; }
       }
     }
@@ -390,6 +347,7 @@ async function refresh(force) {
 $('evm-address').textContent = EVM_ADDRESS;
 $('evm-link').href = `https://sepolia.etherscan.io/address/${EVM_ADDRESS}`;
 
+window.AFRpc.mountDeploymentBar($('deployment-select'), $('deployment-status'));
 refresh(true);
 $('refresh-now').addEventListener('click', () => refresh(true));
 document.addEventListener('visibilitychange', () => {

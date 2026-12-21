@@ -42,3 +42,8 @@ Thumbs.db
 .tmp-*
 
 !contract/Cargo.lock
+
+# Playwright generated reports
+test-results/
+playwright-report/
+playwright/.cache/
