@@ -14,6 +14,12 @@ statistical benchmarks**, and apply only to this artifact/deployment.
 - Local WASM: 649,382 bytes; SHA-256
   `BAC591F5F17CAF33625C36E4E8C22C9CC359E0C4936E8EA5D1D354859998B38F`;
   45 exported functions (+ `memory`).
+- **Post-evidence dependency patch (Phase 3F.3-B):** lockfile-only updates
+  produce a new artifact (658,894 bytes, SHA-256
+  `3C9782B248763E5AC2B1ADC36A9DEFA32E6FFDDFADF239AEB0BBAB651B678C38`, same
+  45 exported functions). That binary has **not** been deployed; its live
+  testnet verification status is **UNVERIFIED**. All evidence below remains
+  bound to the deployed `BAC591F5…` artifact and is preserved unchanged.
 - Historical provenance (see SAF-10 in
   [`security-assessment-v2.md`](security-assessment-v2.md)):
   `53D0D716…` → `F53DF777…` original cause **unresolved** (C1 test-only

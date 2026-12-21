@@ -37,6 +37,16 @@ verified (NotBroadcast / Unverified).
 - Artifact: WASM 649,382 bytes, SHA-256
   `BAC591F5F17CAF33625C36E4E8C22C9CC359E0C4936E8EA5D1D354859998B38F`,
   45 exported functions (+ `memory`).
+- **Post-assessment dependency patch (Phase 3F.3-B):** lockfile-only updates
+  (`serde_json` 1.0.157, `serde`/`serde_core`/`serde_derive` 1.0.230,
+  `pin-project-lite` 0.2.19) produce a new artifact — 658,894 bytes,
+  SHA-256 `3C9782B248763E5AC2B1ADC36A9DEFA32E6FFDDFADF239AEB0BBAB651B678C38`,
+  same 45 exported functions (+ `memory`), Cargo.lock SHA-256
+  `04D44F67FB7D381F8F02908FEE51C11533E845C92CA742524C8D54D7005B04B1` —
+  with 83 Rust tests passing. This new binary is **not** the previously
+  deployed/testnet-verified `BAC591F5…` artifact; its live testnet
+  verification status is **UNVERIFIED**. Historical deployment hashes in
+  this document and the testnet report are preserved unchanged.
 - Out of scope: production/mainnet deployment, ERC-20, distributed
   coordination, TEEs, NEAR Intents, reputation systems (none implemented).
 
@@ -313,6 +323,16 @@ WASM identity re-verified at build (size/hash/exports) in D4.1/D4.2.
     signing ≠ settlement.
 13. **Historical artifact provenance** (SAF-10) and the **D4.2 deployment
     trap anomaly** (SAF-09) remain as documented.
+14. **Deferred cryptographic advisories** (Phase 3E.4-A triage, still open):
+    RUSTSEC-2026-0387 (`crypto-bigint` 0.5.5 timing variability, patched
+    ≥0.7.6) via `elliptic-curve 0.13.8 → p256 → near-vm-runner`, and
+    RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3 AVX-512 arithmetic, patched
+    ≥5.1.0) via `near-crypto 0.38.0`. Both are **native-test-only** in this
+    lockfile (absent from the production WASM dependency graph; AVX-512
+    path is native x86-64 only), and neither has a compatible patched path
+    within near-sdk 5.30.1's pinned constraints — remediation waits on an
+    upstream near-sdk upgrade. Residual risk is confined to the mocked-VM
+    test harness on affected native hosts.
 
 ## 11. Production-readiness limitations
 

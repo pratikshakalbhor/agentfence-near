@@ -121,11 +121,17 @@ near account delete-key <AGENT_ACCOUNT> <AGENT_FCK_PUBLIC_KEY> network-config te
 
 ## Frozen V2 Contract ABI (45 WASM Exports)
 
-Current accepted V2 artifact (`feat/agentfence-v2-governance` @ `d4bb30dc2558001c46e90a57f6106d7d9e518443`, re-verified in D4.1/D4.2):
+Previously deployed and live-verified V2 artifact (`feat/agentfence-v2-governance` @ `d4bb30dc2558001c46e90a57f6106d7d9e518443`, deployed and verified in D4.1/D4.2 — see [`docs/testnet-verification-v2.md`](docs/testnet-verification-v2.md)):
 - Path: `contract/target/wasm32-unknown-unknown/release/agentfence.wasm`
 - Size: **649,382 bytes**
 - SHA-256: **`BAC591F5F17CAF33625C36E4E8C22C9CC359E0C4936E8EA5D1D354859998B38F`**
 - Exported functions: **45** (plus the `memory` export)
+
+Dependency-patched artifact (Phase 3F.3-B lockfile-only updates — `serde_json` 1.0.157, `serde` family 1.0.230, `pin-project-lite` 0.2.19; 83 Rust tests pass; **live testnet verification status: UNVERIFIED** — this binary has not been deployed; it is not identical to the deployed `BAC591F5…` artifact above):
+- Size: **658,894 bytes**
+- SHA-256: **`3C9782B248763E5AC2B1ADC36A9DEFA32E6FFDDFADF239AEB0BBAB651B678C38`**
+- Cargo.lock SHA-256: `04D44F67FB7D381F8F02908FEE51C11533E845C92CA742524C8D54D7005B04B1`
+- Exported functions: **45** (plus the `memory` export), names identical to the accepted ABI
 
 Historical frozen-ABI artifact (`c1e62185bbe47a4358c33e0112386ec649e3f99a`, preserved for provenance — not the current artifact):
 - Size: **647,565 bytes**
