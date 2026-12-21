@@ -246,6 +246,42 @@ cd ../mcp   && npm install && npm run build && npm run typecheck && npm test
 cd ../agent && npm install && npm run typecheck
 ```
 
+### CI verification (GitHub Actions)
+
+Workflow files live in [`.github/workflows/`](.github/workflows/) and use
+least-privilege `contents: read` permissions, commit-SHA-pinned actions,
+explicit timeouts, and no credentials, deployments, or blockchain
+transactions:
+
+- **`rust-ci.yml`** (Linux): pinned Rust 1.99.1 + `wasm32-unknown-unknown`;
+  `cargo fmt --check`, Clippy (`-D warnings`), full locked test suite with
+  `PROPTEST_CASES=256`, locked release WASM build, then
+  `scripts/ci/verify-wasm.sh` (size/SHA-256/export-name comparison against
+  `scripts/ci/expected-exports.txt` and metadata upload).
+- **`typescript-ci.yml`** (Linux + Windows): pinned Node 22.18.0;
+  per-package `npm ci` from committed lockfiles, SDK typecheck/tests/fresh
+  build first, then CLI and MCP tests against the fresh SDK `dist`, then
+  agent typecheck. POSIX permission assertions are platform-gated in the
+  tests themselves (Windows reports non-enforcement); no test is skipped
+  by CI configuration.
+- **`dependency-audit.yml`** (Linux, weekly + on lockfile changes,
+  report-only): `cargo audit` and per-package `npm audit` JSON reports
+  uploaded as artifacts for manual triage.
+
+Local equivalents (locked/deterministic): `cargo test --locked` with
+`PROPTEST_CASES=256`, and per package `npm ci` instead of `npm install`
+above (SDK first, then CLI/MCP against the fresh `dist`).
+
+Dependency policy: advisories are reported, never auto-fixed
+(`npm audit fix --force` is prohibited); upgrades are separate reviewed
+changes. WASM provenance: the accepted local baseline is SHA-256
+`BAC591F5…38F` (649,382 bytes, built and verified locally and on testnet);
+a CI build on a different platform/toolchain may legitimately differ —
+`verify-wasm.sh` reports any such difference explicitly and does not
+overwrite the accepted digest or claim reproducibility. Export *names*
+must always match the accepted ABI. No CI status badge is shown until a
+GitHub-hosted run has actually succeeded.
+
 ---
 
 ## MCP Server (Exact 6-Tool Least-Privilege Surface)

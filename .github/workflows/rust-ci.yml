@@ -1,0 +1,80 @@
+name: rust-ci
+
+on:
+  push:
+    paths:
+      - "contract/**"
+      - "scripts/ci/**"
+      - ".github/workflows/rust-ci.yml"
+  pull_request:
+    paths:
+      - "contract/**"
+      - "scripts/ci/**"
+      - ".github/workflows/rust-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, tests, wasm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install NASM (aws-lc-sys build prerequisite)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --target wasm32-unknown-unknown --component rustfmt,clippy --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contract/target
+          key: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('contract/Cargo.lock') }}-${{ hashFiles('contract/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('contract/Cargo.lock') }}-
+
+      - name: Format check
+        working-directory: contract
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: contract
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Full locked test suite (PROPTEST_CASES=256)
+        working-directory: contract
+        env:
+          PROPTEST_CASES: "256"
+        run: cargo test --locked
+
+      - name: Build locked release WASM
+        working-directory: contract
+        run: cargo build --locked --target wasm32-unknown-unknown --release
+
+      - name: Verify WASM artifact identity and ABI
+        run: bash scripts/ci/verify-wasm.sh
+
+      - name: Upload WASM artifact and metadata
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agentfence-wasm-linux
+          path: wasm-artifact/
+          if-no-files-found: error
+          retention-days: 30
