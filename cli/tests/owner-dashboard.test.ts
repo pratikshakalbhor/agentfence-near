@@ -14,30 +14,49 @@ function createDomSandbox(options?: {
   nowMs?: number;
 }) {
   const html = fs.readFileSync(OWNER_HTML_PATH, 'utf8');
-  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-  if (scripts.length !== 1) {
-    throw new Error(`expected 1 inline script in owner.html, found ${scripts.length}`);
+
+  // Browser document order: shared modules (config.js, rpc.js) execute before
+  // the inline page script. The redesigned owner.html depends on
+  // window.AGENTFENCE_CONFIG and window.AFRpc exported by those shared
+  // modules, so the harness loads the real modules instead of duplicating
+  // production configuration in the test.
+  const external: string[] = [];
+  let inline: string | null = null;
+  for (const tag of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    const src = tag[1]!.match(/\bsrc\s*=\s*["']([^"']+)["']/i)?.[1];
+    if (src) {
+      external.push(src);
+    } else if (inline === null) {
+      inline = tag[2]!;
+    } else {
+      throw new Error('expected 1 inline script in owner.html, found multiple');
+    }
   }
-  const js = scripts[0]![1]!;
+  if (inline === null) {
+    throw new Error('expected 1 inline script in owner.html, found 0');
+  }
+
+  const dashboardDir = path.dirname(OWNER_HTML_PATH);
+  const location = { search: '', href: 'http://localhost/owner.html' };
+  const g = globalThis as any;
 
   const els = new Map<string, any>();
+  const makeEl = (initialValue: string) => ({
+    value: initialValue,
+    style: {},
+    innerHTML: '',
+    textContent: '',
+    appendChild: () => {},
+    addEventListener: () => {},
+    querySelectorAll: () => [],
+  });
   const getEl = (id: string) => {
     if (!els.has(id)) {
-      els.set(id, {
-        value:
-          id === 'op-delay-nanos'
-            ? '3600000000000'
-            : id === 'op-prune-limit'
-              ? '32'
-              : id === 'op-mpc'
-                ? 'v1.signer-prod.testnet'
-                : '',
-        style: {},
-        innerHTML: '',
-        textContent: '',
-        addEventListener: () => {},
-        querySelectorAll: () => [],
-      });
+      els.set(id,
+        id === 'op-delay-nanos' ? makeEl('3600000000000')
+        : id === 'op-prune-limit' ? makeEl('32')
+        : id === 'op-mpc' ? makeEl('v1.signer-prod.testnet')
+        : makeEl(''));
     }
     return els.get(id);
   };
@@ -51,18 +70,18 @@ function createDomSandbox(options?: {
     });
 
   const sandbox: Record<string, any> = {
-    window: {
-      AGENTFENCE_CONFIG: {
-        CONTRACT_ACCOUNT: 'af-b11-c.testnet',
-        AGENT_ACCOUNT: 'agent.testnet',
-        OWNER_ACCOUNT: 'owner.testnet',
-        RPC_URLS: ['https://rpc.mock.test'],
-      },
-    },
-    document: { getElementById: getEl },
+    window: { location },
+    location,
+    document: { getElementById: getEl, createElement: () => makeEl('') },
     fetch: fetchImpl,
     btoa: (s: string) => Buffer.from(s, 'utf8').toString('base64'),
-    TextDecoder,
+    TextDecoder: g.TextDecoder,
+    Promise: g.Promise,
+    AbortController: g.AbortController,
+    URL: g.URL,
+    URLSearchParams: g.URLSearchParams,
+    setTimeout: g.setTimeout,
+    clearTimeout: g.clearTimeout,
     Date: options?.nowMs !== undefined
       ? (() => {
           const fixedNow = options.nowMs;
@@ -80,9 +99,15 @@ function createDomSandbox(options?: {
     console: { warn: () => {}, log: () => {}, error: () => {} },
   };
   vm.createContext(sandbox);
-  new vm.Script(js, { filename: 'dashboard/owner.html' });
-  vm.runInContext(js, sandbox);
-  return { html, js, sandbox, getEl, fetchCalls };
+
+  // Load shared modules first, then the inline page script (browser order).
+  for (const src of external) {
+    const srcPath = path.resolve(dashboardDir, src);
+    const srcJs = fs.readFileSync(srcPath, 'utf8');
+    vm.runInContext(srcJs, sandbox);
+  }
+  vm.runInContext(inline, sandbox);
+  return { html, js: inline, sandbox, getEl, fetchCalls };
 }
 
 function encodeRpcResult(obj: unknown) {
