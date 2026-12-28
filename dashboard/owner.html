@@ -12,7 +12,7 @@
     commands that you review and sign with your own keychain.
   - Serve: npx serve dashboard
 -->
-<link rel="stylesheet" href="theme.css">
+<link rel="stylesheet" href="theme.css?v=20261228-4">
 <style>
   html { scroll-padding-top: 70px; }
   @media (max-width: 600px) { html { scroll-padding-top: 64px; } }
@@ -131,6 +131,7 @@
     <a href="live.html">Live Testnet</a>
     <a href="owner.html" aria-current="page">Governance</a>
     <a href="docs.html">Security &amp; Documentation</a>
+    <span class="readonly-pill" title="This dashboard never signs or submits transactions">Read-only</span>
   </nav>
 
   <div class="deploy-bar">
@@ -618,21 +619,21 @@ async function loadGovernanceStatus() {
     ]);
 
     const delaySec = Number(BigInt(String(gov.timelock_delay_nanos || '0')) / 1000000000n);
-    statusEl.innerHTML = `<div class="op-grid">
-      <div class="op-kv"><strong>Owner</strong><code>${esc(gov.owner)}</code></div>
-      <div class="op-kv"><strong>Pending owner</strong>${gov.pending_owner ? `<code>${esc(gov.pending_owner)}</code>` : '<span class="muted">none</span>'}</div>
-      <div class="op-kv"><strong>Guardian (4 mutations only)</strong>${gov.guardian ? `<code>${esc(gov.guardian)}</code>` : '<span class="muted">none</span>'}</div>
-      <div class="op-kv"><strong>Global pause</strong>${gov.global_paused ? '<span class="badge blocked">PAUSED</span>' : '<span class="badge allowed">ACTIVE</span>'}</div>
-      <div class="op-kv"><strong>Agent revoked</strong>${revoked === true ? '<span class="badge blocked">REVOKED</span>' : '<span class="badge allowed">ACTIVE</span>'}</div>
-      <div class="op-kv"><strong>Timelock delay</strong>${esc(delaySec)}s (<code>${esc(gov.timelock_delay_nanos)}</code> ns)</div>
-      <div class="op-kv"><strong>Versions / Epoch</strong>epoch <code>${esc(gov.ownership_epoch)}</code> &middot; global <code>${esc(gov.global_config_version)}</code> &middot; agent <code>${esc(agentVer)}</code></div>
-      <div class="op-kv"><strong>Proposal capacity</strong>retained <code>${esc(gov.retained_proposal_count)}/${esc(gov.max_retained_proposals)}</code> &middot; agent-scoped <code>${esc(gov.agent_retained_proposal_count)}/${esc(gov.max_agent_retained_proposals)}</code> &middot; per-agent cap <code>${esc(gov.max_pending_proposals_per_agent)}</code></div>
-      <div class="op-kv"><strong>Revoked agents</strong><code>${esc(gov.revoked_agents_count)}</code></div>
+    statusEl.innerHTML = `<div class="gov-grid">
+      <div class="gov-cell"><span class="gov-label">Owner</span><code>${esc(gov.owner)}</code></div>
+      <div class="gov-cell"><span class="gov-label">Pending owner</span>${gov.pending_owner ? `<code>${esc(gov.pending_owner)}</code>` : '<span class="muted">none</span>'}</div>
+      <div class="gov-cell"><span class="gov-label">Guardian (4 mutations only)</span>${gov.guardian ? `<code>${esc(gov.guardian)}</code>` : '<span class="muted">none</span>'}</div>
+      <div class="gov-cell"><span class="gov-label">Global pause</span>${gov.global_paused ? '<span class="badge blocked">PAUSED</span>' : '<span class="badge allowed">ACTIVE</span>'}</div>
+      <div class="gov-cell"><span class="gov-label">Agent revoked</span>${revoked === true ? '<span class="badge blocked">REVOKED</span>' : '<span class="badge allowed">ACTIVE</span>'}</div>
+      <div class="gov-cell"><span class="gov-label">Timelock delay</span>${esc(delaySec)}s (<code>${esc(gov.timelock_delay_nanos)}</code> ns)</div>
+      <div class="gov-cell"><span class="gov-label">Versions / Epoch</span>epoch <code>${esc(gov.ownership_epoch)}</code> &middot; global <code>${esc(gov.global_config_version)}</code> &middot; agent <code>${esc(agentVer)}</code></div>
+      <div class="gov-cell"><span class="gov-label">Proposal capacity</span>retained <code>${esc(gov.retained_proposal_count)}/${esc(gov.max_retained_proposals)}</code> &middot; agent-scoped <code>${esc(gov.agent_retained_proposal_count)}/${esc(gov.max_agent_retained_proposals)}</code> &middot; per-agent cap <code>${esc(gov.max_pending_proposals_per_agent)}</code></div>
+      <div class="gov-cell"><span class="gov-label">Revoked agents</span><code>${esc(gov.revoked_agents_count)}</code></div>
     </div>`;
 
     if (rateWin && typeof rateWin === 'object') {
       rateEl.style.display = '';
-      rateEl.innerHTML = `<strong>Rate window for <code>${esc(activeAgent)}</code>:</strong> minute <code>${esc(rateWin.request_count)}</code> requests (blocked audits: <code>${esc(rateWin.blocked_audit_count)}</code>) &middot; UTC day <code>${esc(rateWin.day_index)}</code>: <code>${esc(rateWin.daily_request_count)}</code> requests`;
+      rateEl.innerHTML = `<strong>Rate window for <code>${esc(activeAgent)}</code>:</strong> minute <code>${esc(rateWin.request_count)}</code> requests (blocked audits: <code>${esc(rateWin.blocked_audit_count)}</code>) &middot; UTC day index <code>${esc(rateWin.day_index)}</code>: <code>${esc(rateWin.daily_request_count)}</code> requests`;
     } else {
       rateEl.style.display = 'none';
     }
